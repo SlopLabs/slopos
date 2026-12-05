@@ -58,6 +58,7 @@ download_firmware() {
     rm -f "${dest}"
   fi
 
+  "${REPO_ROOT}/scripts/host_tools.sh" require setup_ovmf curl
   echo "Downloading $(basename "${dest}") from ${url}" >&2
   curl -L --fail --progress-bar "${url}" -o "${dest}.tmp"
 
@@ -102,6 +103,7 @@ OVMF_NV_STAMP="${OVMF_NV_DIR}/.package-sha256"
 if [ "${1:-}" = "nv" ] && [ "$(cat "${OVMF_NV_STAMP}" 2>/dev/null)" != "${OVMF_NV_PKG_SHA256}" ]; then
   nv_tmp="$(mktemp -d)"
   trap 'rm -rf "${nv_tmp}"' EXIT
+  "${REPO_ROOT}/scripts/host_tools.sh" require setup_ovmf curl zstd
   echo "Downloading the varstore-writing OVMF from ${OVMF_NV_PKG_URL}" >&2
   curl -L --fail --progress-bar "${OVMF_NV_PKG_URL}" -o "${nv_tmp}/ovmf.pkg.tar.zst"
   nv_got="$(sha256_of "${nv_tmp}/ovmf.pkg.tar.zst")"

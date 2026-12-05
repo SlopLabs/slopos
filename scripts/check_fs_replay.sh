@@ -89,10 +89,7 @@ self_test() {
     tmp="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap "rm -rf '$tmp'" EXIT
-    for tool in mke2fs debugfs e2fsck python3; do
-        command -v "$tool" >/dev/null 2>&1 ||
-            { echo "check_fs_replay --self-test: $tool is required" >&2; exit 2; }
-    done
+    "$SCRIPT_DIR/host_tools.sh" require "check_fs_replay --self-test" mke2fs debugfs e2fsck python3 || exit 2
     QUIET=1
 
     ext4_mkfs_args

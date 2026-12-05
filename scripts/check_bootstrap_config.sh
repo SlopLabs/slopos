@@ -146,7 +146,7 @@ inputs_ready() {
         SKIP_REASON="no staged target sysroot — run a tests userland build"
         return 1
     fi
-    command -v python3 >/dev/null 2>&1 || die "python3 is required to run x.py"
+    "$SCRIPT_DIR/host_tools.sh" require "$SELF" python3 || exit 1
     return 0
 }
 

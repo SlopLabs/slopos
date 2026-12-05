@@ -41,8 +41,7 @@ die() {
     exit 1
 }
 
-command -v git >/dev/null 2>&1 || die "git is required to stage the git fixture"
-command -v openssl >/dev/null 2>&1 || die "openssl is required to stage the registry"
+"$(dirname "${BASH_SOURCE[0]}")/host_tools.sh" require "$SELF" git openssl
 rm -rf "$DIR"
 mkdir -p "$DIR"
 DIR="$(cd "$DIR" && pwd)"
@@ -119,7 +118,7 @@ sec1="$WORK/server.sec1"
 head -c 39 "$sec1" | tail -c 32 >"$reg/server.key"
 
 [ -n "$SSHD" ] || exit 0
-command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen is required to stage the ssh fixture"
+"$(dirname "${BASH_SOURCE[0]}")/host_tools.sh" require "$SELF" ssh-keygen
 GIT="$(command -v git)"
 HOST_USER="$(id -un)"
 rm -rf "$SSHD"

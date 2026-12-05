@@ -262,14 +262,23 @@ tool_version() {
     esac
 }
 declare -A TOOL_VERSION=()
+RECIPE_TOOLS=""
 for name in "${ORDER[@]}"; do
     tools="$(template_tools "$(recipe_value "$name" template)")"
     [ -z "$(recipe_values "$name" patch)" ] || tools="$tools git"
     for tool in $tools; do
-        [ -z "${TOOL_VERSION[$tool]:-}" ] || continue
-        command -v "$tool" >/dev/null 2>&1 || die "$tool is required to build $name"
-        TOOL_VERSION[$tool]="$(tool_version "$tool")"
+        case " $RECIPE_TOOLS " in
+            *" $tool "*) ;;
+            *) RECIPE_TOOLS="$RECIPE_TOOLS $tool" ;;
+        esac
     done
+done
+if [ -n "$RECIPE_TOOLS" ]; then
+    # shellcheck disable=SC2086
+    "$SCRIPT_DIR/host_tools.sh" require "$SELF" $RECIPE_TOOLS
+fi
+for tool in $RECIPE_TOOLS; do
+    TOOL_VERSION[$tool]="$(tool_version "$tool")"
 done
 recipe_tools() {
     local tool

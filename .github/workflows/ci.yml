@@ -39,6 +39,7 @@ jobs:
         with:
           job: gates
           go: "true"
+          needs: ci-gates
           rust-cache-bin: "false"
 
       - name: Gates lane
@@ -79,7 +80,7 @@ jobs:
           llvm: "true"
           kvm: "true"
           pinned-sources: "true"
-          apt: xorriso e2fsprogs cmake ninja-build make pkg-config openssh-client
+          needs: ci-suite
 
       - name: Suite lane
         run: just ci-suite
@@ -116,7 +117,8 @@ jobs:
           job: toolchain
           llvm: "true"
           pinned-sources: "true"
-          apt: cmake meson ninja-build ccache pkg-config
+          needs: ci-toolchain
+          apt: ccache
 
       - name: Point ccache at its cache
         run: |
@@ -175,7 +177,7 @@ jobs:
         with:
           job: ostd-verify
           sysroot: "false"
-          apt: unzip
+          needs: verify
 
       - name: Cache Miri sysroot
         uses: actions/cache@v6

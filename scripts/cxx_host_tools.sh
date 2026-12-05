@@ -165,13 +165,9 @@ EOF
     discover || true
     [ -n "$HOST_MAJOR" ] || die "no LLVM >= $MIN_MAJOR toolchain found
        The C++ runtime is built with clang, clang++, ld.lld and llvm-ar
-       of one major, plus cmake and ninja. Install them:
-         Arch / CachyOS   pacman -S clang lld llvm cmake ninja
-         Debian/Ubuntu    apt install clang lld llvm cmake ninja-build
-                          (or apt.llvm.org for a specific major: clang-$SOURCE_MAJOR lld-$SOURCE_MAJOR llvm-$SOURCE_MAJOR)
-         Fedora           dnf install clang lld llvm cmake ninja-build
-         openSUSE         zypper install clang lld llvm cmake ninja
-         Nix              nix shell nixpkgs#llvmPackages_$SOURCE_MAJOR.clang nixpkgs#llvmPackages_$SOURCE_MAJOR.bintools
+       of one major, plus cmake and ninja.
+       $("$SCRIPT_DIR/host_tools.sh" hint clang cmake ninja)
+       Debian and Ubuntu also name a major (clang-$SOURCE_MAJOR lld-$SOURCE_MAJOR llvm-$SOURCE_MAJOR), and apt.llvm.org carries each.
        CLANG/CLANGXX/LD_LLD/LLVM_AR override the names."
 fi
 

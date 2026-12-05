@@ -179,8 +179,8 @@ base_recipe_env     := "RECIPE_PROGRAM_DIR=" + recipes_prefix / "libexec" + " RE
 # builds carries the pairing the running base does.
 base_pairing        := if os() == "slopos" { if path_exists("/usr/share/slopos/remote/remote.conf") == "true" { "/usr/share/slopos/remote" } else { "" } } else { "" }
 
-[doc("Install Rust + Go toolchains, materialize the owned `slopos` sysroot, and verify workspace; on SlopOS, hold the toolchain image to the one this tree needs")]
-setup:
+[doc("Install the pinned Rust toolchain, materialize the owned `slopos` sysroot, verify the workspace and report the host tools the recipes still lack; on SlopOS, hold the toolchain image to the one this tree needs")]
+setup: (_need "setup")
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "{{os()}}" = slopos ]; then
@@ -189,12 +189,15 @@ setup:
         sysroot="$(rustc --print sysroot)"
         why="$(tp_hold_toolchain . "$sysroot" 2>&1)" || { echo "just setup: $why" >&2; exit 1; }
         echo "just setup: the toolchain at $sysroot is $(tp_toolchain_identity .), the one this tree needs"
-        exit 0
+    else
+        scripts/ensure_toolchain.sh
+        if scripts/host_tools.sh has go; then
+            scripts/ensure_go.sh
+        fi
+        mkdir -p {{build_dir}}
+        CARGO_TARGET_DIR={{cargo_target_dir}} {{host_cargo}} metadata --locked --format-version 1 >/dev/null
     fi
-    scripts/ensure_toolchain.sh
-    scripts/ensure_go.sh
-    mkdir -p {{build_dir}}
-    CARGO_TARGET_DIR={{cargo_target_dir}} {{host_cargo}} metadata --locked --format-version 1 >/dev/null
+    scripts/host_tools.sh doctor
 
 # Where a recipe runs. A build or a gate runs on both systems. One that
 # emulates a machine, or needs the host's image or cross-build tools, depends
@@ -207,6 +210,16 @@ _host recipe:
 [no-exit-message]
 _slopos recipe:
     @[ "{{os()}}" = slopos ] || { echo "just {{recipe}}: installs into the SlopOS machine it runs on; from this host, just remote-install installs on a paired one" >&2; exit 1; }
+
+# Listed before a recipe's other dependencies, so a missing tool is reported
+# before anything is built. scripts/host_tools.txt names each recipe's tools.
+[no-exit-message]
+_need recipe:
+    @scripts/host_tools.sh need {{recipe}}
+
+[doc("Report the host tools the recipes run: which are missing, the command that installs them on this system, and the recipes each one blocks")]
+doctor:
+    @scripts/host_tools.sh doctor
 
 # A userland build, the same on both systems: the base's programs, libc.so and
 # the apps, and with `--test` the suite's programs and the C++ runtime. On the
@@ -384,7 +397,7 @@ _variant-base variant:
     just {{ if variant =~ '^(release|dev)$' { "_initramfs" } else if variant =~ '^(release-)?tests$' { "_initramfs-tests" } else { error("the variants are release, dev, tests and release-tests, not " + variant) } }}
 
 [doc("Build the package laid out in DIR (bin/, libexec/, lib/, share/ and .package/{release,declare}) into builddir/packages/<name>.pkg and its sidecar <name>.meta, checked as pkgctl checks an install against this build's libc.so. PACKAGE_KEY names an SSH Ed25519 key to sign the sidecar with, for `pkgctl install-signed`; `scripts/remote.py install --package` installs it on a paired machine")]
-package DIR: _build-userland
+package DIR: (_need "package") _build-userland
     scripts/build_package.sh "{{DIR}}" "{{build_dir}}/packages" "{{build_dir}}/libc.so"
 
 # A kernel build around scripts/build_kernel.sh, the same on both systems: the
@@ -400,15 +413,15 @@ _kernel variant features='':
     {{xtask}} lint kernel-pml4-writer
 
 [doc("Build a system: the kernel, builddir/kernel-<VARIANT>.elf, and the base it boots with, builddir/initramfs.cpio, or builddir/initramfs-tests.cpio for a tests variant, whose kernel carries the suite and whose base the suite's programs. VARIANT is release, dev, tests or release-tests; KERNEL_RELEASE=1 makes release the default, dev otherwise")]
-build VARIANT=kernel_variant: (_variant-kernel VARIANT) (_variant-base VARIANT)
+build VARIANT=kernel_variant: (_need "build") (_variant-kernel VARIANT) (_variant-base VARIANT)
 
 # No base: building the userland binaries is most of the wall
 # clock, and a gate-only job has no use for them.
 [doc("Build the kernel ELF alone, skipping the userland and the base — for gate-only jobs")]
-build-kernel-only: (_kernel kernel_variant)
+build-kernel-only: (_need "build-kernel-only") (_kernel kernel_variant)
 
 [doc("On SlopOS, try a build: build the kernel, the userland, the base and the apps for VARIANT (release, dev or tests), hold the build to the base interface and libc.so's growth, and hand the base and the kernel to bootctl base try, which runs the base at once when the running kernel serves it, writing nothing, and otherwise writes it for the next boot and puts the kernel into the spare slot, armed to boot once; it prints the command that keeps the trial. The apps' image goes in with pkgctl once the running libc.so is the one they were built against; otherwise the command that installs it is printed")]
-install VARIANT="release": (_slopos "install") (_variant-kernel VARIANT) (_variant-base VARIANT) base-interface libc-exports
+install VARIANT="release": (_slopos "install") (_need "install") (_variant-kernel VARIANT) (_variant-base VARIANT) base-interface libc-exports
     #!/usr/bin/env bash
     set -euo pipefail
     bootctl base try "$PWD/{{build_dir}}/{{ if VARIANT =~ 'tests$' { "initramfs-tests.cpio" } else { "initramfs.cpio" } }}" \
@@ -421,7 +434,7 @@ install VARIANT="release": (_slopos "install") (_variant-kernel VARIANT) (_varia
     fi
 
 [doc("On SlopOS, try a build's kernel: build the VARIANT kernel (release, dev, tests or release-tests), hold the tree to the base interface, and put the kernel into the boot slot that is not the default, arming one boot of it, which bootctl reboot tries and bootctl commit keeps")]
-install-kernel VARIANT="release": (_slopos "install-kernel") (_variant-kernel VARIANT) base-interface
+install-kernel VARIANT="release": (_slopos "install-kernel") (_need "install-kernel") (_variant-kernel VARIANT) base-interface
     #!/usr/bin/env bash
     set -euo pipefail
     slot="$(bootctl spare)"
@@ -439,7 +452,7 @@ _install-medium: (_host "_install-medium") _build-userland
     LIMINE_DIR={{limine_dir}} ESSENTIALS={{essentials_image}} scripts/build_install_medium.sh "{{install_medium}}" ${toolchain:+"$toolchain"}
 
 [doc("Build the live ISO (builddir/slop.iso): kernel + initramfs, runs from RAM with no disk, and installs from it with /bin/installer. PAYLOAD=1 builds the release kernel and adds the toolchain image and a clone of HEAD in a partition the kernel mounts from the stick, which the installer offers to the new root and copies to /src; booted as a CD, as boot-live attaches it, the kernel reads no payload. REMOTE=1 packs the base paired with this host's broker (builddir/initramfs-remote.cpio), so the live system and every system installed from it dial `just remote-serve`; that ISO carries the broker's token and is for your own machines. Honors BOOT_CMDLINE")]
-iso: (_host "iso") _initramfs _install-medium (_kernel kernel_variant)
+iso: (_host "iso") (_need "iso") _initramfs _install-medium (_kernel kernel_variant)
     #!/usr/bin/env bash
     set -euo pipefail
     base="{{initramfs}}"
@@ -518,7 +531,7 @@ _qemu-boot mode video iso fs_image *extra_env:
 # unrefreshed, because the host cannot write into an image whose journal the
 # kernel has yet to replay.
 [doc("Boot the development machine and spin the Wheel of Fate: a persistent / carrying the toolchain and a clone of HEAD, and an A/B boot disk the guest installs into. KERNEL_RELEASE=0 for a dev kernel, VIDEO=0 for serial only, ports=7777,8080 to forward")]
-boot: (_host "boot")
+boot: (_host "boot") (_need "boot")
     #!/usr/bin/env bash
     set -euo pipefail
     export KERNEL_RELEASE="${KERNEL_RELEASE:-1}"
@@ -536,15 +549,15 @@ boot: (_host "boot")
         just _qemu-boot "interactive" "${VIDEO:-1}" {{boot_disk}} {{fs_image_persist}} BOOT_DISK_IMG={{boot_disk}} {{net_env}}
 
 [doc("just boot without the Wheel of Fate")]
-boot-fast: (_host "boot-fast")
+boot-fast: (_host "boot-fast") (_need "boot-fast")
     ROULETTE=0 just boot
 
 [doc("just boot-fast on the dev kernel with QEMU's GDB stub and monitor on Unix sockets in the build directory; attach with debug-gdb, debug-bt or debug-monitor")]
-boot-debug: (_host "boot-debug")
+boot-debug: (_host "boot-debug") (_need "boot-debug")
     QEMU_DEBUG=1 QEMU_MONITOR_SOCK="$PWD/{{monitor_sock}}" QEMU_GDB_SOCK="$PWD/{{gdb_sock}}" KERNEL_RELEASE=0 ROULETTE=0 just boot
 
 [doc("Boot the live ISO from RAM with no disk attached, as bare metal runs it; spins the Wheel of Fate unless ROULETTE=0")]
-boot-live: (_host "boot-live") iso
+boot-live: (_host "boot-live") (_need "boot-live") iso
     just _qemu-boot "interactive" "${VIDEO:-1}" {{iso}} {{fs_image}} QEMU_NO_ROOT_DISK=1 {{net_env}}
 
 ui_shots_width  := env("UI_SHOTS_WIDTH", "1280")
@@ -555,7 +568,7 @@ icons:
     {{host_cargo}} run -q -p slopos-icons
 
 [doc("Boot the live ISO and save a PNG of every surface under builddir/ui-shots; name scenes to take only those, --no-install to stop the installer at review")]
-ui-shots *ARGS: (_host "ui-shots")
+ui-shots *ARGS: (_host "ui-shots") (_need "ui-shots")
     ROULETTE=0 QEMU_FB_AUTO=0 QEMU_FB_WIDTH={{ui_shots_width}} QEMU_FB_HEIGHT={{ui_shots_height}} just iso
     QEMU_BIN={{qemu_bin}} QEMU_SMP={{qemu_smp}} QEMU_MEM=2G QEMU_ACCEL={{qemu_accel}} \
     QEMU_CPU={{qemu_cpu}} GPU={{gpu}} OVMF_DIR={{ovmf_dir}} \
@@ -564,7 +577,7 @@ ui-shots *ARGS: (_host "ui-shots")
         --width {{ui_shots_width}} --height {{ui_shots_height}} {{ARGS}}
 
 [doc("Install check: on one disk in the bare-metal layout, register SlopOS's firmware entry, install a kernel into a boot slot, try it once, commit it, and roll back a slot that panics and one that aborts, each leaving its crash record; then try a base, which runs at once and writes nothing, and commit it, which a reboot keeps; end a trial with a rollback, which writes nothing; roll a base back, which runs at once too; and hand over one the kernel does not serve beside a kernel that does, which goes to the disk with that kernel in the spare slot, and which the kernel passes over for the previous; across the reboots of one QEMU, with the ESP untouched")]
-test-install: (_host "test-install")
+test-install: (_host "test-install") (_need "test-install")
     #!/usr/bin/env bash
     set -euo pipefail
     TEST_CMDLINE="{{test_cmdline}} tests.run=*install*,*base_tests*" BOOTDISK_PANIC_ENTRY=1 \
@@ -632,7 +645,7 @@ test-install: (_host "test-install")
     echo "test-install: registered, installed, tried, committed and rolled back a kernel and a base, with the ESP untouched (qemu rc=$rc); log in $log"
 
 [doc("Guest install check: the guest takes HEAD over git, builds its kernel and base on the self-hosting root, installs the base as the one every slot boots and the kernel into slot b, and boots them; that system pushes a commit the host fetches; then it commits the slot and rolls back a slot that panics")]
-test-install-guest: (_host "test-install-guest")
+test-install-guest: (_host "test-install-guest") (_need "test-install-guest")
     #!/usr/bin/env bash
     set -euo pipefail
     [ -f "{{toolchain_image}}/slopos-toolchain.pkg" ] || { echo "FAIL: no toolchain image at {{toolchain_image}} — run just toolchain" >&2; exit 1; }
@@ -704,7 +717,7 @@ test-install-guest: (_host "test-install-guest")
 # the medium in a CD drive the kernel has no driver for, so without its
 # payload.
 [doc("Installer check: from the ISO on a USB stick, visible as sda and never offered, its payload partition read over USB, install SlopOS onto a blank disk (erase), beside another system (free space) and over an existing partition (reuse), then boot each disk with the stick gone, build and install the system there and commit it, and, from the stick again, check, mount and roll back the blank disk in the rescue shell, interrupt one at a terminal, and reinstall keeping its root; from the ISO in a CD drive the kernel cannot read, install onto a blank disk without the toolchain (optical); the host holds every table to sfdisk, every root to e2fsck, every FAT volume to fsck.fat and the other system's partitions, entries and files to their bytes. INSTALLER_PAYLOAD=0 installs without the toolchain and clones a slot instead of building one; names a subset: just test-installer foreign")]
-test-installer *DISKS: (_host "test-installer")
+test-installer *DISKS: (_host "test-installer") (_need "test-installer")
     #!/usr/bin/env bash
     set -euo pipefail
     payload=1
@@ -967,7 +980,7 @@ test-installer *DISKS: (_host "test-installer")
     exit "$failed"
 
 [doc("Boot the live ISO headless for BOOT_LOG_TIMEOUT seconds, serial log in test_output.log; fails unless /sbin/init launched")]
-boot-log: (_host "boot-log") iso
+boot-log: (_host "boot-log") (_need "boot-log") iso
     #!/usr/bin/env bash
     set -euo pipefail
     just _qemu-boot "logged" "0" {{iso}} {{fs_image}} "BOOT_LOG_TIMEOUT={{boot_log_timeout}} LOG_FILE={{log_file}} QEMU_NO_ROOT_DISK=1"
@@ -978,7 +991,7 @@ boot-log: (_host "boot-log") iso
 # they never rebuild.
 
 [doc("Capture all-CPU backtraces from the running kernel (writes builddir/freeze-gdb.log)")]
-debug-bt: (_host "debug-bt")
+debug-bt: (_host "debug-bt") (_need "debug-bt")
     @test -f {{kernel_elf}} || { echo "missing {{kernel_elf}} — run 'just boot-debug' first" >&2; exit 1; }
     @test -S "{{gdb_sock}}" || { echo "no GDB socket at {{gdb_sock}} — boot with 'just boot-debug' first" >&2; exit 1; }
     @echo "Attaching to QEMU GDB stub at {{gdb_sock}}…"
@@ -992,7 +1005,7 @@ debug-bt: (_host "debug-bt")
     @echo "Wrote {{build_dir}}/freeze-gdb.log"
 
 [doc("Interactive GDB attached to the running kernel (Ctrl-D to exit)")]
-debug-gdb: (_host "debug-gdb")
+debug-gdb: (_host "debug-gdb") (_need "debug-gdb")
     @test -f {{kernel_elf}} || { echo "missing {{kernel_elf}} — run 'just boot-debug' first" >&2; exit 1; }
     @test -S "{{gdb_sock}}" || { echo "no GDB socket at {{gdb_sock}} — boot with 'just boot-debug' first" >&2; exit 1; }
     gdb -q {{kernel_elf}} \
@@ -1000,7 +1013,7 @@ debug-gdb: (_host "debug-gdb")
         -ex 'target remote {{gdb_sock}}'
 
 [doc("Connect to the QEMU monitor socket — info cpus, cpu N, info registers, …")]
-debug-monitor: (_host "debug-monitor")
+debug-monitor: (_host "debug-monitor") (_need "debug-monitor")
     @test -S "{{monitor_sock}}" || { echo "no monitor socket at {{monitor_sock}} — boot with 'just boot-debug' first" >&2; exit 1; }
     @echo "Connecting to QEMU monitor — type 'quit' or Ctrl-D to detach…"
     socat - "UNIX-CONNECT:{{monitor_sock}}"
@@ -1013,12 +1026,12 @@ debug-monitor: (_host "debug-monitor")
 rr_skip := "slopos_core::syscall::tests::test_kill_process_group_semantics,slopos_drivers::tests::apic_timer_tests::test_lapic_timer_tick_rate_reasonable"
 
 [doc("Record a deterministic test run to builddir/replay.bin (TCG, smp=1)")]
-rr-record: (_host "rr-record")
+rr-record: (_host "rr-record") (_need "rr-record")
     TEST_CMDLINE="{{test_cmdline}} tests.skip={{rr_skip}}" just _iso-tests
     scripts/qemu_rr.sh record "{{iso_tests}}" "{{fs_image_tests}}"
 
 [doc("Replay builddir/replay.bin under interactive GDB (gdbstub halted on a Unix socket in the build directory)")]
-rr-replay: (_host "rr-replay")
+rr-replay: (_host "rr-replay") (_need "rr-replay")
     @test -f {{build_dir}}/replay.bin || { echo "no recording — run 'just rr-record' first" >&2; exit 1; }
     QEMU_GDB_SOCK="$PWD/{{gdb_sock}}" scripts/qemu_rr.sh replay "{{iso_tests}}" "{{fs_image_tests}}" &
     sleep 2
@@ -1026,7 +1039,7 @@ rr-replay: (_host "rr-replay")
     -pkill -f 'rr=replay'
 
 [doc("Batch reverse-debug: run to fault; pass WATCH=<VA> to reverse-find its writer")]
-rr-gdb WATCH='0': (_host "rr-gdb")
+rr-gdb WATCH='0': (_host "rr-gdb") (_need "rr-gdb")
     @test -f {{build_dir}}/replay.bin || { echo "no recording — run 'just rr-record' first" >&2; exit 1; }
     QEMU_GDB_SOCK="$PWD/{{gdb_sock}}" scripts/qemu_rr.sh replay "{{iso_tests}}" "{{fs_image_tests}}" &
     sleep 2
@@ -1040,38 +1053,38 @@ _build-run-tests:
     cd tools/run_tests && go build -o ../../{{build_dir}}/run_tests .
 
 [doc("Run the SlopOS test harness — live progress bar, per-failure detail; pass a 'glob' filter as the positional argument")]
-test FILTER='': (_host "test") _build-run-tests
+test FILTER='': (_host "test") (_need "test") _build-run-tests
     {{build_dir}}/run_tests --filter "{{FILTER}}"
 
 [doc("Re-run only the tests that failed on the previous `just test` invocation.")]
-test-rerun-failed: (_host "test-rerun-failed") _build-run-tests
+test-rerun-failed: (_host "test-rerun-failed") (_need "test-rerun-failed") _build-run-tests
     {{build_dir}}/run_tests --rerun-failed
 
 [doc("Same as `just test` but dump captured klog of every test (not only failures).")]
-test-verbose FILTER='': (_host "test-verbose") _build-run-tests
+test-verbose FILTER='': (_host "test-verbose") (_need "test-verbose") _build-run-tests
     {{build_dir}}/run_tests --verbose --filter "{{FILTER}}"
 
 [doc("Suppress per-test output; render only failures + summary.")]
-test-quiet FILTER='': (_host "test-quiet") _build-run-tests
+test-quiet FILTER='': (_host "test-quiet") (_need "test-quiet") _build-run-tests
     {{build_dir}}/run_tests --quiet --filter "{{FILTER}}"
 
 [doc("Passthrough QEMU stdout verbatim — KTAP and klog interleaved. Last-resort debugging.")]
-test-raw: (_host "test-raw") _build-run-tests
+test-raw: (_host "test-raw") (_need "test-raw") _build-run-tests
     {{build_dir}}/run_tests --raw
 
 [doc("Append one JSON event per line to PATH (machine-consumable).")]
-test-json PATH: (_host "test-json") _build-run-tests
+test-json PATH: (_host "test-json") (_need "test-json") _build-run-tests
     {{build_dir}}/run_tests --json "{{PATH}}"
 
 [doc("Skip the kernel-side test phase; run only the userland tests.")]
-test-userland-only: (_host "test-userland-only") _iso-tests-userland-only _build-run-tests
+test-userland-only: (_host "test-userland-only") (_need "test-userland-only") _iso-tests-userland-only _build-run-tests
     {{build_dir}}/run_tests --no-build --iso "{{iso_tests}}" --fs-image "{{fs_image_tests}}"
 
 # Parsed here: after the recipe name, just passes `NAME=value` through as a
 # literal argument rather than setting anything.
 [positional-arguments]
 [doc("Run the suite on a tests kernel built elsewhere, e.g. by the guest, without building one: just test-elf [ELF=]builddir/guest-tests.elf [BASE=<tests base.cpio>] ['glob']")]
-test-elf +ARGS: (_host "test-elf") _fs-image _fs-image-tests _initramfs-tests _build-run-tests
+test-elf +ARGS: (_host "test-elf") (_need "test-elf") _fs-image _fs-image-tests _initramfs-tests _build-run-tests
     #!/usr/bin/env bash
     set -euo pipefail
     elf="" base="{{initramfs_tests}}" filter=""
@@ -1092,7 +1105,7 @@ test-elf +ARGS: (_host "test-elf") _fs-image _fs-image-tests _initramfs-tests _b
 
 # In the body, not a dependency: `_iso-tests` rebuilds the fs image, which must not happen between the boots.
 [doc("Two-boot persistence check: write+fsync, power down, boot the same image, read the payload back")]
-test-persist: (_host "test-persist") _build-run-tests
+test-persist: (_host "test-persist") (_need "test-persist") _build-run-tests
     #!/usr/bin/env bash
     set -euo pipefail
     TEST_CMDLINE="{{test_cmdline}} tests.run=*persist*" just _iso-tests
@@ -1115,7 +1128,7 @@ test-persist: (_host "test-persist") _build-run-tests
 # The ISO is built in the body, not as a dependency, so it carries this
 # cmdline: the test runs only when named exactly, since it ends the machine.
 [doc("Rude-exit check: a boot fsyncs a file into the root's journal and dies holding it; the host's e2fsck must replay it")]
-test-rude-exit: (_host "test-rude-exit") _build-run-tests
+test-rude-exit: (_host "test-rude-exit") (_need "test-rude-exit") _build-run-tests
     #!/usr/bin/env bash
     set -euo pipefail
     TEST_CMDLINE="{{test_cmdline}} tests.run=slopos_fs::tests::rude_exit::test_ext4_rude_exit" just _iso-tests
@@ -1133,7 +1146,7 @@ test-rude-exit: (_host "test-rude-exit") _build-run-tests
 # The ISO names the explicit tests, which run only when named since the host
 # must pull and plug devices for them.
 [doc("USB check: both QEMU xHCI models, qemu-xhci on MSI-X and nec-usb-xhci on MSI, each with a stick at every speed, QEMU's hub with two devices behind it and a full-speed keyboard, and an ext4 stick and a read-only drive; the guest must enumerate every device and bind every stick, through two rounds of QMP pulls and plugs give back every slot, page and claim, keep what it fsynced on the ext4 stick across a pull mid-write, mount the read-only drive read-only, then reset each controller")]
-test-usb: (_host "test-usb") _initramfs-tests (_kernel kernel_variant_tests kernel_features_tests)
+test-usb: (_host "test-usb") (_need "test-usb") _initramfs-tests (_kernel kernel_variant_tests kernel_features_tests)
     #!/usr/bin/env bash
     set -euo pipefail
     tests=slopos_drivers::tests::usb_tests::test_usb_01_controllers_run
@@ -1166,7 +1179,7 @@ test-usb: (_host "test-usb") _initramfs-tests (_kernel kernel_variant_tests kern
 # because the image takes minutes to build once and is then preserved; the
 # per-run ratchet that CI does grade is `run_tests gate fsperf` on the suite's capture.
 [doc("Capacity check: mount and write a 16 GiB volume, then grade the mount and write cost")]
-test-capacity: (_host "test-capacity") _build-run-tests _fs-image-capacity
+test-capacity: (_host "test-capacity") (_need "test-capacity") _build-run-tests _fs-image-capacity
     #!/usr/bin/env bash
     set -euo pipefail
     TEST_CMDLINE="{{test_cmdline}} tests.run=*capacity*" just _iso-tests
@@ -1189,7 +1202,7 @@ test-capacity: (_host "test-capacity") _build-run-tests _fs-image-capacity
 # Separate from `just test`, which runs the same utests on a root with no
 # toolchain and no clone, and they pass by saying so.
 [doc("Toolchain check at 6G on the self-hosting root: install the toolchain image the host built and hold it to its root, hold the clone to its vendored crates, climb the ladder (rustc, rustc+cc, cargo with a build script and a proc macro, cargo fetching a git dependency through libgit2 and a crate over HTTPS from a loopback sparse registry, clang, git reading the clone and reaching the host, ssh and git over ssh to the host's sshd, git cloning GitHub, cargo resolving the lockfiles from crates.io over HTTPS, a bash script, a Ninja graph, a CMake project, the toolchain's identity against the clone's pins, just running a justfile and refusing `just boot` in the clone, cargo fmt formatting a crate and cargo clippy linting one), and find a clone made on / intact after a power-off")]
-test-toolchain: (_host "test-toolchain") _build-run-tests
+test-toolchain: (_host "test-toolchain") (_need "test-toolchain") _build-run-tests
     #!/usr/bin/env bash
     set -euo pipefail
     just _fs-image-selfhost
@@ -1235,7 +1248,7 @@ test-toolchain: (_host "test-toolchain") _build-run-tests
     echo "test-toolchain: the ladder held on both boots, and the clone's commit $written survived the power-off"
 
 [doc("Self-hosting check: the guest takes HEAD over git, builds the dev and tests systems — kernel, userland and base — on the self-hosting root and grades its own build with `just precommit`; the host holds the root to e2fsck, confirms the ELF gates on both kernels and runs the suite on the guest's tests kernel and base")]
-test-selfhost: (_host "test-selfhost") _build-run-tests
+test-selfhost: (_host "test-selfhost") (_need "test-selfhost") _build-run-tests
     #!/usr/bin/env bash
     set -euo pipefail
     [ -f "{{toolchain_image}}/slopos-toolchain.pkg" ] || { echo "FAIL: no toolchain image at {{toolchain_image}} — run just toolchain" >&2; exit 1; }
@@ -1271,7 +1284,7 @@ test-selfhost: (_host "test-selfhost") _build-run-tests
 # builds HEAD. The libc.so the boot ran is kept beside the log: user ticks
 # symbolize against the objects that took them.
 [doc("Benchmark the guest's loop: boot the optimized tests kernel on the self-hosting root with prof=on, build the dev and tests kernels from clean, grade them with `just precommit`, and summarize where the time went (builddir/bench-selfhost.log)")]
-bench-selfhost: (_host "bench-selfhost") _build-run-tests
+bench-selfhost: (_host "bench-selfhost") (_need "bench-selfhost") _build-run-tests
     #!/usr/bin/env bash
     set -euo pipefail
     [ -f "{{toolchain_image}}/slopos-toolchain.pkg" ] || { echo "FAIL: no toolchain image at {{toolchain_image}} — run just toolchain" >&2; exit 1; }
@@ -1314,7 +1327,7 @@ _initramfs-remote *ARGS: (_host "_initramfs-remote") _build-userland _base-recip
 
 [positional-arguments]
 [doc("Run the broker remoted dials, on this host's LAN address (REMOTE_HOST) and port 7330 (REMOTE_PORT), offering the release kernel and a base paired with it (builddir/initramfs-remote.cpio) as bootstrap downloads; prints how to boot them on the machine and, with ufw active, the rule to add")]
-remote-serve *ARGS: (_host "remote-serve") (_kernel "release")
+remote-serve *ARGS: (_host "remote-serve") (_need "remote-serve") (_kernel "release")
     #!/usr/bin/env bash
     set -euo pipefail
     port="${REMOTE_PORT:-7330}"
@@ -1325,7 +1338,7 @@ remote-serve *ARGS: (_host "remote-serve") (_kernel "release")
 
 [positional-arguments]
 [doc("Build a base paired with the broker under a fresh SLOPOS_BUILD_TAG and try it on the paired machine with bootctl base try, which runs it at once when its kernel serves it, and keep it once its agent answers from it; when the release kernel differs from the one running, build it under the tag too and hand it over beside the base: a base the running kernel does not serve goes to the disk with it, and otherwise it goes into the spare slot alone; either way boot it once and wait for it to come back with that tag; --commit then makes it the default")]
-remote-install *ARGS: (_host "remote-install")
+remote-install *ARGS: (_host "remote-install") (_need "remote-install")
     #!/usr/bin/env bash
     set -euo pipefail
     tag="remote-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -1353,7 +1366,7 @@ remote-install *ARGS: (_host "remote-install")
 # dialled. The kernel carries a build tag and is built in a target directory
 # of its own, so the tag never rebuilds the shared one.
 [doc("Remote-control check: boot an installed machine whose base is paired with a broker on this host and drive it through scripts/remote.py — wait for its build tag; run commands and check stdout, stderr, exit codes, cwd, env, stdin, a timeout and two at once; push a random 8 MiB file, pull it back byte-identical; read /dev/kmsg; find the base's pairing unwritable and a pairing planted on the root ignored; serve from two daemons; install a base that runs at once; install into the spare slot, reboot into it and commit it, keeping that base; power off with /bin/halt and require QEMU to exit")]
-test-remote: (_host "test-remote") _build-userland _base-recipes
+test-remote: (_host "test-remote") (_need "test-remote") _build-userland _base-recipes
     #!/usr/bin/env bash
     set -euo pipefail
     work="$PWD/{{build_dir}}/remote-e2e"
@@ -1539,7 +1552,7 @@ test-remote: (_host "test-remote") _build-userland _base-recipes
 # /tmp is memory on SlopOS, and some of these tests write disk images: there
 # they take the root's /var/tmp.
 [doc("Run host-side unit tests: abi, gfx, font, keymap-core, terminal-core, shell-core, editor-core, shooter-core, net-core, nvme-core, rtl8168-core, usb-core, hid-core, cpufreq-core, ext4-core, verity-core, http-core, remote-core, installer-core, priv-core, fat-core, boot-core, accounts-core, package-core, tls-core, chrome-core, fate-core, splash-core, theme-core, settings-core, settings-app, slibc-core, kallsyms, initramfs, package, icons, the gates of tools/xtask and, on Linux and macOS, tools/run_tests, plus the slopos-ostd suite natively (same tests KernMiri interprets, seconds instead of minutes — catches assertion drift early; UB detection still needs `just check-miri`)")]
-test-host:
+test-host: (_need "test-host")
     {{ if os() == "slopos" { "TMPDIR=/var/tmp " } else { "" } }}{{host_cargo}} test -p slopos-abi -p slopos-gfx -p slopos-font -p slopos-keymap-core -p slopos-terminal-core -p slopos-shell-core -p slopos-editor-core -p slopos-shooter-core -p slopos-net-core -p slopos-nvme-core -p slopos-rtl8168-core -p slopos-usb-core -p slopos-hid-core -p slopos-cpufreq-core -p slopos-ext4-core -p slopos-verity-core -p slopos-http-core -p slopos-remote-core -p slopos-installer-core -p slopos-priv-core -p slopos-fat-core -p slopos-boot-core -p slopos-accounts-core -p slopos-settings-core -p slopos-settings-app -p slopos-package-core -p slopos-tls-core -p slopos-chrome-core -p slopos-fate-core -p slopos-splash-core -p slopos-theme-core -p slopos-slibc-core -p slopos-ostd -p slopos-kallsyms -p slopos-initramfs -p slopos-package -p slopos-icons -p slopos-xtask
     {{ if os() == "slopos" { "" } else { "just check-tests-host" } }}
 
@@ -1627,7 +1640,7 @@ tcb-ratio:
     {{xtask}} lint tcb-ratio
 
 [doc("Download + pin the Verus toolchain (verification/verus.toml) under third_party/verus")]
-ensure-verus:
+ensure-verus: (_need "ensure-verus")
     scripts/ensure_verus.sh >/dev/null
 
 [doc("Materialise third_party/vendor: every crates.io package the workspace and -Zbuild-std compile, pinned by the two lockfiles")]
@@ -1639,19 +1652,19 @@ check-offline-build: vendor
     scripts/check_offline_build.sh --require
 
 [doc("Materialise the pinned rustc source tree with the SlopOS target patch under third_party/slopos-rustc-src (fetches 265 MB)")]
-rustc-src: (_host "rustc-src")
+rustc-src: (_host "rustc-src") (_need "rustc-src")
     scripts/make_rustc_src.sh
 
 [doc("Cross-build the Rust toolchain that runs on SlopOS. Hours of CPU; `just check-bootstrap-config` is the affordable half. `--pgo` builds it as a Rust release is (ThinLTO, one codegen unit, PGO with the profiles `just toolchain-profile` gathers, made first when missing or stale).")]
-toolchain *ARGS: (_host "toolchain")
+toolchain *ARGS: (_host "toolchain") (_need "toolchain")
     scripts/bootstrap_slopos_toolchain.sh {{ARGS}}
 
 [doc("Gather the PGO profiles for `just toolchain` from an instrumented Linux-hosted build of the same compiler running the kernel build (builddir/slopos-pgo). `--optimized-host` also builds that compiler with them, for timing a host kernel build; `--force` regenerates.")]
-toolchain-profile *ARGS: (_host "toolchain-profile")
+toolchain-profile *ARGS: (_host "toolchain-profile") (_need "toolchain-profile")
     scripts/make_toolchain_profile.sh {{ARGS}}
 
 [doc("Build the recipes under toolchain/recipes/ (zlib, nghttp2, Mbed TLS, OpenSSL, curl, libssh2, libgit2, git, OpenSSH, and the programs the guest's builds run) for SlopOS from their pinned tarballs into builddir/slopos-recipes/prefix; names build only those and what they depend on")]
-recipes *NAMES: (_host "recipes") _build-userland-tests
+recipes *NAMES: (_host "recipes") (_need "recipes") _build-userland-tests
     BUILD_DIR={{build_dir}} scripts/build_recipes.sh {{NAMES}}
 
 [doc("Hold the cross-build plan and the compiler wrapper to the toolchain they claim to produce. Needs `just rustc-src` and a tests userland build first.")]
@@ -1663,7 +1676,7 @@ check-rustc-target:
     scripts/check_rustc_target.sh --require
 
 [doc("Materialise the pinned llvm-project sources with the SlopOS port applied under third_party/llvm-project-<version>.src (1.5 GB on disk)")]
-llvm-src: (_host "llvm-src")
+llvm-src: (_host "llvm-src") (_need "llvm-src")
     scripts/make_slopos_llvm_src.sh
 
 [doc("Compile LLVM's Support library for x86_64-unknown-slopos. Needs `just llvm-src` and a tests userland build first.")]
@@ -1675,7 +1688,7 @@ check-clang-driver:
     scripts/check_clang_driver.sh --require
 
 [doc("Machine-check the OSTD critical-path proofs under verification/proofs/ on the pinned Verus toolchain. Pass a proof stem to verify one file.")]
-verify FILTER='':
+verify FILTER='': (_need "verify")
     scripts/verify.sh "{{FILTER}}"
 
 [doc("Hold the private call surface (abi's private calls and the Linux calls the kernel answers) to BASE_INTERFACE; --record appends the next ledger row, --print writes the surface")]
@@ -1703,7 +1716,7 @@ check-gates: base-interface
 # the host's tools and carry a `--self-test`, run first, since a gate whose
 # patterns have rotted produces output nobody can trust.
 [doc("Run every framekernel gate — check-gates, then the host's toolchain, pin and image-tool gates — no fmt, clippy, KernMiri or Verus (requires a prior `just build`)")]
-check-framekernel-gates: (_host "check-framekernel-gates") check-gates
+check-framekernel-gates: (_host "check-framekernel-gates") (_need "check-framekernel-gates") check-gates
     scripts/check_fs_image.sh --self-test
     scripts/check_fs_replay.sh --self-test
     python3 scripts/fs_tree.py --self-test
@@ -1739,7 +1752,7 @@ check-toolchain-coverage:
     scripts/check_linker_script.sh --linker wild
 
 [doc("Clippy over every target the tree builds — the host crates, the kernel's crate graph, the userland — each with its build's own flags; name `host`, `kernel` or `userland` to run one")]
-clippy *TARGETS:
+clippy *TARGETS: (_need "clippy")
     {{ensure_toolchain}}
     {{xtask}} clippy {{TARGETS}}
 
@@ -1755,16 +1768,16 @@ check-framekernel: check-framekernel-gates clippy
 # wraps the build steps only: a gate that asks what a compiler does must get a
 # fresh answer, not a cached one.
 [doc("Every CI lane on this machine, in CI's order: what a green CI run proves, reproduced locally. The toolchain lane fetches ~2 GB of pinned sources")]
-ci: ci-gates ci-candidates ci-suite ci-toolchain check-miri verify
+ci: (_need "ci") ci-gates ci-candidates ci-suite ci-toolchain check-miri verify
 
 # The lane a SlopOS machine runs before a commit, and the same command on the
 # host. `just ci` adds what needs the host: the suite under QEMU, the
 # toolchain and image gates, KernMiri and Verus.
 [doc("Before a commit, on either system: formatting, the host crates' tests, clippy over every target, the dev system built, and every gate over the tree and that build, the base interface and libc.so's growth among them")]
-precommit: fmt test-host clippy (build "dev") check-gates libc-exports
+precommit: (_need "precommit") fmt test-host clippy (build "dev") check-gates libc-exports
 
 [doc("CI's gates lane: formatting, the host tests, clippy, the dev kernel and every framekernel gate, the offline build, and the release kernel with its gates")]
-ci-gates:
+ci-gates: (_need "ci-gates")
     just fmt
     just test-host
     just clippy
@@ -1792,7 +1805,7 @@ ci-candidates:
 # rest. `--raw` because the progress renderer leaves klog out of a green run,
 # and the log gates read the LOCKDEP/SCHEDCPU lines in it.
 [doc("CI's suite lane: the tests system booted once, its capture (builddir/ci-test.log) held to the test list, lockdep and SMP gates, its image to e2fsck and the ownership map, the tests kernel to the authority gate; then test-persist, test-rude-exit, test-usb and test-toolchain. Fails at the end if any check did")]
-ci-suite: (_host "ci-suite") _build-run-tests
+ci-suite: (_host "ci-suite") (_need "ci-suite") _build-run-tests
     #!/usr/bin/env bash
     set -uo pipefail
     export RUSTC_WRAPPER="${CI_RUSTC_WRAPPER:-}"
@@ -1814,7 +1827,7 @@ ci-suite: (_host "ci-suite") _build-run-tests
 # A check runs whenever the inputs it reads were made, even if an unrelated
 # check before it failed, so one red check does not hide the rest.
 [doc("CI's toolchain lane: materialise the llvm-project and rustc sources, build the tests userland, then every check of the port; the lane fails at the end if any step did")]
-ci-toolchain: (_host "ci-toolchain")
+ci-toolchain: (_host "ci-toolchain") (_need "ci-toolchain")
     #!/usr/bin/env bash
     set -uo pipefail
     failed=()
@@ -1861,7 +1874,7 @@ show-qemu-resolution: (_host "show-qemu-resolution")
     fi
 
 [doc("Check formatting")]
-fmt:
+fmt: (_need "fmt")
     {{host_cargo}} fmt --all -- --check
 
 [doc("Clean build artifacts")]

@@ -1,0 +1,114 @@
+# The tools the build runs that the tree does not build itself, and where each
+# system gets them. scripts/host_tools.sh reads this file for every recipe's
+# preflight (`_need` in the justfile), the scripts' own checks, `just doctor`
+# and the packages CI installs. Nothing else lists a tool or a package.
+#
+#   system <name> <install command>     one column of the tool rows, in this order
+#   tool <command> <a cell per system> <what the build does with it>
+#   set <name> <member>...              a command, or +<set>
+#   recipes <set> <recipe>...           the recipes held to the set
+#
+# A cell is the package that carries the command, several joined by commas;
+# `-` where the system has no package for it yet; `~` where the system does
+# not run the step that needs it. No row and no recipe is written for one
+# system: a system is a column, and what it lacks is a cell.
+
+system arch    sudo pacman -S --needed
+system debian  sudo apt install
+system fedora  sudo dnf install
+system brew    brew install
+system slopos  -
+
+#    command             arch            debian          fedora              brew        slopos
+tool rustup              rustup          rustup          rustup              rustup      ~                 installs the pinned nightly the tree builds with
+tool cargo               rustup          rustup          rustup              rustup      slopos-toolchain  builds the recipes written in Rust
+tool cc                  gcc             gcc             gcc                 -           slopos-toolchain  links the tools built for this machine
+tool git                 git             git             git                 git         slopos-toolchain  applies the toolchain forks and clones the tree for the guest
+tool curl                curl            curl            curl                curl        base              fetches the pinned sources and firmware
+tool xz                  xz              xz-utils        xz                  xz          -                 unpacks the pinned tarballs
+tool zstd                zstd            zstd            zstd                zstd        -                 unpacks the firmware a boot disk boots with
+tool clang               clang,lld,llvm  clang,lld,llvm  clang,lld,llvm      llvm,lld    slopos-toolchain  with clang++, ld.lld and llvm-ar of one major, compiles the C++ runtime and the programs cross-built for SlopOS
+tool cmake               cmake           cmake           cmake               cmake       slopos-toolchain  configures the C++ runtime every base carries
+tool ninja               ninja           ninja-build     ninja-build         ninja       slopos-toolchain  builds the C++ runtime
+tool make                make            make            make                make        ~                 builds e2fsprogs, which every base carries
+tool pkg-config          pkgconf         pkg-config      pkgconf-pkg-config  pkgconf     ~                 finds the libraries the cross-built programs link
+tool python3             python          python3         python3             python      -                 populates and seals the disk images
+tool mke2fs              e2fsprogs       e2fsprogs       e2fsprogs           e2fsprogs   base              makes the ext4 images
+tool debugfs             e2fsprogs       e2fsprogs       e2fsprogs           e2fsprogs   base              populates the ext4 images
+tool resize2fs           e2fsprogs       e2fsprogs       e2fsprogs           e2fsprogs   base              grows the persistent root
+tool e2fsck              e2fsprogs       e2fsprogs       e2fsprogs           e2fsprogs   base              checks an image before it is reused
+tool dumpe2fs            e2fsprogs       e2fsprogs       e2fsprogs           e2fsprogs   base              reads an image's layout
+tool sfdisk              util-linux      fdisk           util-linux          util-linux  -                 partitions the boot disk
+tool mkfs.fat            dosfstools      dosfstools      dosfstools          dosfstools  -                 formats the boot disk's ESP
+tool mmd                 mtools          mtools          mtools              mtools      -                 makes directories on the ESP
+tool mcopy               mtools          mtools          mtools              mtools      -                 copies Limine and the kernel slots onto the boot disk
+tool truncate            coreutils       coreutils       coreutils           coreutils   -                 sizes the disk images
+tool dd                  coreutils       coreutils       coreutils           coreutils   -                 writes the partitions into the boot disk
+tool sha256sum           coreutils       coreutils       coreutils           coreutils   base              checks the pinned downloads
+tool xorriso             libisoburn      xorriso         xorriso             xorriso     -                 writes the live ISO
+tool qemu-system-x86_64  qemu-full       qemu-system-x86 qemu-system-x86     qemu        -                 runs the machine
+tool go                  go              golang-go       golang              go          ~                 builds the test runner
+tool sshd                openssh         openssh-server  openssh-server      -           -                 serves the guest's git over ssh in the toolchain check
+tool ssh-keygen          openssh         openssh-client  openssh             openssh     slopos-toolchain  makes the keys of the ssh fixture
+tool openssl             openssl         openssl         openssl             openssl     -                 signs the certificates of a pairing and of the registry fixture
+tool jq                  jq              jq              jq                  jq          -                 reads cargo's metadata in the licence gate
+tool meson               meson           meson           meson               meson       -                 configures the recipes built with Meson
+tool perl                perl            perl            perl                perl        -                 configures OpenSSL
+tool unzip               unzip           unzip           unzip               unzip       -                 unpacks the pinned Verus release
+tool nm                  binutils        binutils        binutils            binutils    -                 lists the C++ runtime's undefined symbols
+tool gdb                 gdb             gdb             gdb                 gdb         -                 attaches to the kernel under QEMU
+tool socat               socat           socat           socat               socat       -                 reaches the QEMU monitor socket
+
+# One set per step of a build, then the sets the recipes are held to. `build`
+# is the kernel and a base: the base carries e2fsprogs, cross-built with the
+# C++ runtime's compiler, so a boot needs clang as much as the suite does.
+set rust          rustup cc git curl
+set build         +rust clang cmake ninja make pkg-config
+set image         mke2fs debugfs resize2fs e2fsck dumpe2fs python3
+set limine        curl xz
+set bootdisk      +limine sfdisk mkfs.fat mmd mcopy truncate dd zstd
+set iso           +limine xorriso python3
+set qemu          qemu-system-x86_64 curl
+set host-tests    +rust go
+set precommit     +build go
+set boot          +build +image +bootdisk +qemu
+set live-iso      +build +iso
+set live          +live-iso +qemu
+set machine       +build +image +iso +qemu
+set test          +machine go
+set install-test  +machine +bootdisk sha256sum
+set ladder        +test sshd ssh-keygen openssl
+set remote        +build python3 openssl
+set remote-test   +remote +image +bootdisk +qemu
+set sources       git curl xz
+set ports         +build +sources meson perl python3
+set gates         +rust python3 jq mke2fs debugfs e2fsck dumpe2fs
+set ci-gates      +gates go
+set verify        rustup curl unzip
+set ci            +ci-gates +ladder +ports +verify
+set debugger      gdb
+set replay        qemu-system-x86_64 gdb
+set monitor       socat
+
+recipes rust          setup fmt clippy build-kernel-only install-kernel
+recipes build         build package install
+recipes host-tests    test-host
+recipes precommit     precommit
+recipes boot          boot boot-fast boot-debug
+recipes live-iso      iso
+recipes live          boot-live boot-log ui-shots
+recipes test          test test-rerun-failed test-verbose test-quiet test-raw test-json test-userland-only test-elf test-persist test-rude-exit test-capacity
+recipes machine       test-usb rr-record
+recipes install-test  test-install test-install-guest test-installer
+recipes ladder        test-toolchain test-selfhost bench-selfhost ci-suite
+recipes remote        remote-serve remote-install
+recipes remote-test   test-remote
+recipes sources       rustc-src llvm-src
+recipes ports         recipes toolchain toolchain-profile ci-toolchain
+recipes gates         check-framekernel-gates
+recipes ci-gates      ci-gates
+recipes verify        verify ensure-verus
+recipes ci            ci
+recipes debugger      debug-gdb debug-bt
+recipes replay        rr-replay rr-gdb
+recipes monitor       debug-monitor

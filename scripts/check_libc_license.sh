@@ -35,9 +35,7 @@ case "$MODE" in
     "" | --self-test) ;;
     *) echo "usage: $SELF.sh [--self-test]" >&2; exit 2 ;;
 esac
-for tool in jq python3; do
-    command -v "$tool" >/dev/null 2>&1 || { echo "$SELF: $tool is required" >&2; exit 2; }
-done
+"$SCRIPT_DIR/host_tools.sh" require "$SELF" jq python3 || exit 2
 
 # SPDX operators are all upper or all lower case; identifiers match in any.
 operator() {

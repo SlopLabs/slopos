@@ -48,31 +48,24 @@ I²C and GPIO drivers. The slop has escaped the sandbox.
 
 ## Get It Running
 
-> **You need:** QEMU, xorriso, e2fsprogs, [`just`](https://github.com/casey/just) — plus Go ≥ 1.22 if you want `just test`, and `openssl` for `just test-host`'s TLS interop tests
+> **You need:** [`rustup`](https://rustup.rs) and [`just`](https://github.com/casey/just). `just doctor` lists every other tool a recipe runs (QEMU, clang, cmake, e2fsprogs, xorriso, Go for the tests) and prints the one command that installs what your machine lacks.
 
 ```bash
-# macOS
-brew install qemu xorriso e2fsprogs just go
-
-# Debian/Ubuntu
-sudo apt install qemu-system-x86 xorriso e2fsprogs golang
-cargo install just  # or: https://github.com/casey/just#installation
-
-# Arch (btw)
-sudo pacman -S qemu-full xorriso e2fsprogs just go
-
-# Then:
+just doctor         # what is missing, and the command that installs it here
 just setup          # installs the pinned rust nightly + the forked `slopos` sysroot
 just boot-live      # spins the wheel, from RAM
 ```
 
+A recipe checks its tools before it builds anything, so a missing one costs a second, not a build.
+
 | Command | What it does |
 |---------|--------------|
-| `just boot` | Boot the development machine, wheel first: a persistent `/` carrying the toolchain and a clone of this checkout. Also needs clang, lld, cmake, ninja, util-linux (sfdisk), dosfstools and mtools |
+| `just boot` | Boot the development machine, wheel first: a persistent `/` carrying the toolchain and a clone of this checkout |
 | `just boot-fast` | `just boot` without the Wheel of Fate (coward) |
 | `just boot-live` | Boot the live ISO from RAM in a window, as bare metal runs it; nothing persists. `ROULETTE=0` skips the wheel |
 | `just test` | Run the test suite — thousands of tests — under QEMU, split across parallel boots on a big host |
 | `just ci` | Run every CI lane locally, with the commands CI runs |
+| `just doctor` | Report the host tools the recipes run, the command that installs the missing ones, and the recipes each blocks |
 | `just --list` | Everything else (there's a lot) |
 
 To build SlopOS inside SlopOS, cross-build the toolchain once (`just toolchain`,

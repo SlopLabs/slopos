@@ -82,7 +82,7 @@ LLVM_PROFILE="$OUT/llvm.profdata"
 RUSTC_PROFILE="$OUT/rustc.profdata"
 WRAPPER="$SCRIPT_DIR/rustc_neutral_metadata.sh"
 
-command -v python3 >/dev/null 2>&1 || die "python3 is required to run x.py"
+"$SCRIPT_DIR/host_tools.sh" require "$SELF" python3
 # The source subtrees a real build needs, staged as the SlopOS build stages
 # them: one tree serves both.
 BUILD_DIR="$BUILD_DIR" "$SCRIPT_DIR/bootstrap_slopos_toolchain.sh" --sources-only

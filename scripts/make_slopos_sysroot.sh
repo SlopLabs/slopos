@@ -91,7 +91,7 @@ register() {
     if [ "$linked" = "$want" ]; then
         return 0
     fi
-    command -v rustup >/dev/null 2>&1 || die "rustup is required to register the $TP_TOOLCHAIN_NAME toolchain"
+    "$SCRIPT_DIR/host_tools.sh" require "$SELF" rustup || exit 1
     if [ -n "$linked" ]; then
         rustup toolchain uninstall "$TP_TOOLCHAIN_NAME" >/dev/null
     fi
@@ -173,7 +173,7 @@ tp_unpack_libc_crate "$REPO_ROOT" "$LIBC_DIR" || die "could not stage the pinned
 # under `[patch.crates-io]` in library/Cargo.toml, so the tree it names has to
 # be unpacked and patched before that resolution exists.
 # ---------------------------------------------------------------------------
-command -v git >/dev/null 2>&1 || die "git is required to apply the fork patches (git apply)"
+"$SCRIPT_DIR/host_tools.sh" require "$SELF" git
 
 LIBC_PATCHES="$(tp_apply_patches "$REPO_ROOT" "$TP_OVERLAY_REL/libc/")" ||
     die "the libc fork did not apply"

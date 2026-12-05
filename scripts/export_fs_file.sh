@@ -23,8 +23,7 @@ die() {
 }
 
 [ -f "$IMAGE" ] || die "$IMAGE does not exist"
-command -v debugfs >/dev/null && command -v dumpe2fs >/dev/null && command -v e2fsck >/dev/null ||
-    die "debugfs, dumpe2fs and e2fsck (e2fsprogs) are not installed"
+"$(dirname "${BASH_SOURCE[0]}")/host_tools.sh" require "$SELF" debugfs dumpe2fs e2fsck
 unrest="$(ext4_unrest "$IMAGE")"
 [ -z "$unrest" ] ||
     die "$IMAGE is not at rest ($unrest); boot it once so its journal replays, shut the guest down, then export"

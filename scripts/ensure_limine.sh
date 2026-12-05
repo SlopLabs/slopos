@@ -45,6 +45,7 @@ if [ "$STALE" = 0 ] && [ -d "$LIMINE_DIR" ] && [ -n "$(ls -A "$LIMINE_DIR" 2>/de
     exit 1
 fi
 
+"$SCRIPT_DIR/host_tools.sh" require ensure_limine curl xz
 echo "Fetching Limine v${LIMINE_VERSION} binaries..." >&2
 
 TMP="$(mktemp -d)"

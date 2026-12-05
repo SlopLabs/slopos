@@ -23,10 +23,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TOOLCHAIN_FILE="${REPO_ROOT}/rust-toolchain.toml"
 
-if ! command -v rustup >/dev/null 2>&1; then
-    echo "rustup is required to install the pinned nightly toolchain" >&2
-    exit 1
-fi
+"$SCRIPT_DIR/host_tools.sh" require ensure_toolchain rustup
 
 RUST_CHANNEL="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$TOOLCHAIN_FILE")"
 if [ -z "$RUST_CHANNEL" ]; then
@@ -34,7 +31,9 @@ if [ -z "$RUST_CHANNEL" ]; then
     exit 1
 fi
 
-if ! rustup toolchain list | grep -q "^${RUST_CHANNEL}"; then
+# RUSTUP_AUTO_INSTALL=0: rustup otherwise installs a rust-toolchain.toml's
+# missing toolchain just to list, which it has deprecated.
+if ! RUSTUP_AUTO_INSTALL=0 rustup toolchain list | grep "^${RUST_CHANNEL}" >/dev/null; then
     rustup toolchain install "$RUST_CHANNEL" \
         --component=rust-src \
         --component=rustfmt \

@@ -45,6 +45,7 @@ ISO="${2:?Usage: qemu_rr.sh <record|replay> <iso> <fs_image>}"
 FS_IMAGE="${3:?Usage: qemu_rr.sh <record|replay> <iso> <fs_image>}"
 
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
+QEMU_BIN="$QEMU_BIN" "$SCRIPT_DIR/host_tools.sh" require qemu_rr qemu-system-x86_64
 QEMU_MEM="${QEMU_MEM:-512M}"
 RRFILE="${RRFILE:-${REPO_ROOT}/builddir/replay.bin}"
 RRDISK="${RRDISK:-${REPO_ROOT}/builddir/rrdisk.qcow2}"

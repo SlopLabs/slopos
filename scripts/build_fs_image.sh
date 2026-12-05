@@ -129,16 +129,6 @@ if [ "$(uname -s)" = "Darwin" ]; then
     export PATH="${BREW_PREFIX}/opt/e2fsprogs/sbin:${BREW_PREFIX}/opt/e2fsprogs/bin:${PATH}"
 fi
 
-if ! command -v mke2fs >/dev/null 2>&1; then
-    echo "mke2fs is required to create $IMAGE_PATH" >&2
-    exit 1
-fi
-
-if ! command -v debugfs >/dev/null 2>&1; then
-    echo "debugfs is required to populate $IMAGE_PATH" >&2
-    exit 1
-fi
-
 # debugfs exits 0 whatever a request did, and prints its banner on stderr on
 # every run: the banner is dropped, and any other line there fails the call.
 debugfs() {
@@ -152,6 +142,7 @@ mkdir -p "$IMAGE_DIR"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+"$SCRIPT_DIR/host_tools.sh" require build_fs_image mke2fs debugfs
 # shellcheck source=lib/ext4.sh
 . "$SCRIPT_DIR/lib/ext4.sh"
 # shellcheck source=lib/root_layout.sh

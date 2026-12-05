@@ -224,7 +224,7 @@ $(echo "$touched" | sed 's/^/       /')
 
     compare_stamp "$root/scripts/make_slopos_cxx.sh" "$out" "$(dirname "$libc")"
 
-    command -v nm >/dev/null 2>&1 || fail "nm is required to check the runtime's undefined symbols"
+    "$SCRIPT_DIR/host_tools.sh" require "$SELF" nm || exit 1
     local work
     work="$(mktemp -d)"
     symbols undefined "$out/lib/libc++.so" "$work/undefined"

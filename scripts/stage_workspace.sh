@@ -51,7 +51,7 @@ die() {
 # repository on 9419.
 GIT_PEER="git://10.0.2.4"
 
-command -v git >/dev/null 2>&1 || die "git is required to stage the workspace"
+"$SCRIPT_DIR/host_tools.sh" require "$SELF" git
 git -C "$REPO_ROOT" rev-parse --verify -q HEAD >/dev/null ||
     die "the workspace clones this checkout, which has no HEAD"
 [ -z "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no)" ] ||

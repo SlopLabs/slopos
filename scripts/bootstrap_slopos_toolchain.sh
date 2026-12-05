@@ -137,7 +137,7 @@ JOBS="${BOOTSTRAP_JOBS:-$(nproc)}"
 [ -f "$SRC/x.py" ] || die "no rustc sources at $TP_RUSTC_SRC_REL — run scripts/make_rustc_src.sh"
 [ "$(cat "$SRC/$TP_STAMP_NAME" 2>/dev/null)" = "$(tp_rustc_stamp "$REPO_ROOT")" ] ||
     die "$TP_RUSTC_SRC_REL is stale — run scripts/make_rustc_src.sh"
-command -v python3 >/dev/null 2>&1 || die "python3 is required to run x.py"
+"$SCRIPT_DIR/host_tools.sh" require "$SELF" python3
 
 CXX_TOOLS="$("$SCRIPT_DIR/cxx_host_tools.sh")"
 eval "$CXX_TOOLS"
@@ -182,7 +182,7 @@ LLVM_STAMP_WANT="$(
 if [ "$DRY_RUN" -eq 0 ]; then
     [ -f "$TARBALL" ] ||
         die "no $TARBALL to take src/llvm-project and library/ from — run scripts/make_rustc_src.sh"
-    command -v git >/dev/null 2>&1 || die "git is required to apply the forks"
+    "$SCRIPT_DIR/host_tools.sh" require "$SELF" git || exit 1
 
     if [ "$(cat "$LLVM_STAMP" 2>/dev/null)" != "$LLVM_STAMP_WANT" ]; then
         ts_set_aside "$SRC/src/llvm-project"
@@ -238,8 +238,7 @@ CXX_ABI_FLAGS="$("$SCRIPT_DIR/make_slopos_cxx.sh" --print-abi-flags)"
 RECIPES_DIR="${SLOPOS_RECIPES_DIR:-$BUILD_DIR/slopos-recipes}"
 RECIPES_PREFIX="$RECIPES_DIR/prefix"
 if [ "$DRY_RUN" -eq 0 ]; then
-    command -v pkg-config >/dev/null 2>&1 ||
-        die "pkg-config is required: the -sys crates find the recipes through it, and build their bundled copies without it"
+    "$SCRIPT_DIR/host_tools.sh" require "$SELF" pkg-config
     BUILD_DIR="$BUILD_DIR" SLOPOS_RECIPES_DIR="$RECIPES_DIR" "$SCRIPT_DIR/build_recipes.sh" ||
         die "the recipes did not build"
     cp -a "$RECIPES_PREFIX"/lib/lib*.so* "$SYSROOT/lib/"

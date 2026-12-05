@@ -27,9 +27,7 @@ ESP_MIB=100
 DATA_MIB=512
 REUSED_MIB=10240
 
-for tool in sfdisk mkfs.fat mmd mcopy mke2fs truncate dd sha256sum; do
-    command -v "$tool" >/dev/null || { echo "$SELF: $tool is required" >&2; exit 1; }
-done
+"$SCRIPT_DIR/host_tools.sh" require "$SELF" sfdisk mkfs.fat mmd mcopy mke2fs truncate dd sha256sum
 . "$SCRIPT_DIR/lib/bootdisk.sh"
 bootdisk_layout
 

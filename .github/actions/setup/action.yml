@@ -18,10 +18,13 @@ inputs:
     description: Install clang, lld and llvm of the C++ runtime's pinned major and point the build at them
     default: "false"
   kvm:
-    description: Install QEMU and require /dev/kvm
+    description: Require /dev/kvm and a QEMU that offers it
     default: "false"
+  needs:
+    description: The recipes the job runs, space-separated; scripts/host_tools.txt names the packages they lack on the runner
+    default: ""
   apt:
-    description: Further Debian packages, space-separated
+    description: Debian packages no recipe asks for, space-separated
     default: ""
   pinned-sources:
     description: Restore the C++ runtime and the pinned llvm-project and recipe tarballs
@@ -58,12 +61,12 @@ runs:
     - shell: bash
       env:
         LLVM: ${{ inputs.llvm }}
-        KVM: ${{ inputs.kvm }}
+        NEEDS: ${{ inputs.needs }}
         APT: ${{ inputs.apt }}
       run: |
         pkgs="$APT"
+        [ -z "$NEEDS" ] || pkgs="$pkgs $(scripts/host_tools.sh packages $NEEDS)"
         [ "$LLVM" = "true" ] && pkgs="$pkgs clang-18 lld-18 llvm-18"
-        [ "$KVM" = "true" ] && pkgs="$pkgs qemu-system-x86"
         if [ -n "${pkgs// /}" ]; then
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends $pkgs

@@ -35,6 +35,8 @@ if [ ! -f "$KERNEL" ]; then
 fi
 [ -f "$BASE" ] || { echo "No base at $BASE" >&2; exit 1; }
 
+"$SCRIPT_DIR/host_tools.sh" require build_iso xorriso
+
 # Ensure Limine is available
 "$SCRIPT_DIR/ensure_limine.sh"
 . "$SCRIPT_DIR/lib/bootdisk.sh"

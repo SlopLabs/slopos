@@ -62,12 +62,7 @@ case "${1:-}" in
     *)           IMAGE="$1" ;;
 esac
 
-for tool in e2fsck dumpe2fs; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "check_fs_image: $tool is required (install e2fsprogs)" >&2
-        exit 2
-    fi
-done
+"$SCRIPT_DIR/host_tools.sh" require check_fs_image e2fsck dumpe2fs || exit 2
 
 # Each way `image` departs from the map, one line apiece: a directory whose
 # owner is not the record's or whose mode is not the map's, and a missing one

@@ -47,14 +47,7 @@ ROOT_IMAGE="${BOOTDISK_ROOT_IMAGE:-}"
 
 LIMINE_DIR="${LIMINE_DIR:-${REPO_ROOT}/third_party/limine}"
 
-missing=""
-for tool in sfdisk mkfs.fat mmd mcopy truncate dd; do
-    command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
-done
-if [ -n "$missing" ]; then
-    echo "$SELF: missing host tools:$missing (sfdisk: util-linux or fdisk, mkfs.fat: dosfstools, mmd/mcopy: mtools)" >&2
-    exit 1
-fi
+"$SCRIPT_DIR/host_tools.sh" require "$SELF" sfdisk mkfs.fat mmd mcopy truncate dd
 
 for input in "$KERNEL" "$BASE" ${ROOT_IMAGE:+"$ROOT_IMAGE"}; do
     if [ ! -f "$input" ]; then

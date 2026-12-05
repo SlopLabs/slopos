@@ -80,9 +80,7 @@ inputs_ready() {
     tools="$("$SCRIPT_DIR/cxx_host_tools.sh")" ||
         die "no host LLVM toolchain — see scripts/cxx_host_tools.sh"
     eval "$tools"
-    for tool in cmake ninja; do
-        command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
-    done
+    "$SCRIPT_DIR/host_tools.sh" require "$SELF" cmake ninja || exit 1
     return 0
 }
 

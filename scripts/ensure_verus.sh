@@ -96,12 +96,8 @@ if [ -n "$VERUS_SHA256" ]; then
     echo "${VERUS_SHA256}  ${TMP}/verus.zip" | sha256sum -c - >&2
 fi
 
-if command -v unzip >/dev/null 2>&1; then
-    unzip -q "$TMP/verus.zip" -d "$TMP/unpacked"
-else
-    echo "ensure_verus: 'unzip' not found; install it (apt-get install unzip)." >&2
-    exit 1
-fi
+"$SCRIPT_DIR/host_tools.sh" require ensure_verus unzip
+unzip -q "$TMP/verus.zip" -d "$TMP/unpacked"
 
 # The asset unpacks into a single top-level `verus-x86-linux/` directory;
 # flatten its contents into VERUS_DIR.

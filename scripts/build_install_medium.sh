@@ -117,7 +117,7 @@ for recipe in $BASE_RECIPES; do
 done
 mkdir -p "$STAGE/sources/scripts/lib"
 for script in build_recipes.sh make_slopos_cross.sh cxx_host_tools.sh make_slopos_cxx.sh \
-    lib/rustc_build_settings.sh; do
+    host_tools.sh host_tools.txt lib/rustc_build_settings.sh; do
     cp "$SCRIPT_DIR/$script" "$STAGE/sources/scripts/$script"
 done
 trees+=("$STAGE/sources=sources")

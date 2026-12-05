@@ -36,6 +36,7 @@ FS_IMAGE="${3:?Usage: qemu_run.sh <mode> <iso> <fs_image>}"
 
 # ── Configuration with defaults ──────────────────────────────────────────────
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
+QEMU_BIN="$QEMU_BIN" "$SCRIPT_DIR/host_tools.sh" require qemu_run qemu-system-x86_64
 QEMU_SMP="${QEMU_SMP:-4}"
 # The suite needs more than an interactive boot: `bigprog_test` holds ~170 MiB
 # resident beside a 74 MB kernel and a 39 MB initramfs.
@@ -412,26 +413,7 @@ stdvga_args() {
     VIDEO_ARGS=(-vga none -device "VGA,id=video0,edid=on,xres=${fb_width},yres=${fb_height},vgamem_mb=${vgamem_mb}")
 }
 
-# True only if the named display device both EXISTS and INITIALIZES without
-# crashing. A grep of `-device help` is not enough: a virtio-gpu PCI module
-# installed without its base `virtio-gpu-device` module is listed but segfaults
-# at instance_init (the child type is unregistered). Spin up a paused throwaway
-# VM (`-S` halts before guest code, after device realize) and check it survives.
-gpu_device_usable() {
-    local dev="$1"
-    "$QEMU_BIN" -device help 2>/dev/null | grep -q "\"$dev\"" || return 1
-    "$QEMU_BIN" -machine q35 -nodefaults -no-user-config -display none \
-        -serial null -S -device "$dev" >/dev/null 2>&1 &
-    local pid=$!
-    sleep 0.5
-    if kill -0 "$pid" 2>/dev/null; then
-        kill "$pid" 2>/dev/null
-        wait "$pid" 2>/dev/null
-        return 0
-    fi
-    wait "$pid" 2>/dev/null
-    return 1
-}
+. "$SCRIPT_DIR/lib/qemu_probe.sh"
 
 # Build VIDEO_ARGS for a virtio display device, falling back to stdvga (the
 # kernel then sees no virtio-gpu PCI device and stays on the passive
@@ -522,7 +504,7 @@ NET_GUESTFWD=",guestfwd=tcp:${ECHO_PEER_ADDR}:${ECHO_PEER_PORT}-cmd:${ECHO_PEER_
 # connection to the host's syslog.
 NET_GITFWD=""
 if [ -n "$GIT_PUSH_REPO" ]; then
-    command -v git >/dev/null 2>&1 || { echo "qemu_run.sh: GIT_PUSH_REPO needs git on PATH" >&2; exit 1; }
+    "$SCRIPT_DIR/host_tools.sh" require qemu_run git
     case "$GIT_PUSH_REPO" in
         /*) ;;
         *) echo "qemu_run.sh: GIT_PUSH_REPO=$GIT_PUSH_REPO is not an absolute path" >&2; exit 1 ;;

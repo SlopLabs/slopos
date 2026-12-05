@@ -157,10 +157,7 @@ CXX_TOOLS="$("$SCRIPT_DIR/cxx_host_tools.sh")"
 eval "$CXX_TOOLS"
 
 if [ "$PRINT_STAMP" -eq 0 ]; then
-    for tool in cmake ninja; do
-        command -v "$tool" >/dev/null 2>&1 ||
-            die "$tool is required to build the C++ runtime"
-    done
+    "$SCRIPT_DIR/host_tools.sh" require "$SELF" cmake ninja
 fi
 
 # The pin's values, the C headers and `libbuiltins.a`. Deliberately not

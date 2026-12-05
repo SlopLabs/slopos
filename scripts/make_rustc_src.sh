@@ -116,7 +116,7 @@ if [ "$(tp_sha256_file "$TARBALL")" != "$SHA_WANT" ]; then
        actual:   $SHA_GOT"
 fi
 
-command -v git >/dev/null 2>&1 || die "git is required to apply the compiler fork (git apply)"
+"$SCRIPT_DIR/host_tools.sh" require "$SELF" git
 
 rm -rf "$SRC.part"
 ts_set_aside "$SRC"
