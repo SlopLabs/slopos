@@ -14,6 +14,7 @@ editing.
 
 | Document | Scope |
 |----------|-------|
+| `ROADMAP.md` | The order of everything: eight milestones, each with its features, sizes and exit test, and the decisions they rest on |
 | `KNOWN_ISSUES.md` | Working notes on open issues; verify before using as source of truth |
 | `ci-latency.md` | Where CI's wall clock goes, the lane rule that bounds it, and the cold-build work still open |
 | `self-hosting-on-hardware.md` | Developing SlopOS on an installed machine: how a kernel and a base are replaced and tried there, the rules every change keeps, what is left (testing without a host, userland that still waits for a boot) and what turns on at v1 |
