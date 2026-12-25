@@ -439,21 +439,21 @@ fn initialize_handler_tables() {
         handler_tables::install_panic(vector, exception_default_panic);
     }
 
-    handler_tables::install_panic(EXCEPTION_DIVIDE_ERROR, exception_fatal);
+    handler_tables::install_panic(EXCEPTION_DIVIDE_ERROR, exception_divide_error);
     // NMI (vector 2) is answered in `common_exception_handler_impl`; no entry.
     handler_tables::install_panic(EXCEPTION_DOUBLE_FAULT, exception_double_fault);
     handler_tables::install_panic(EXCEPTION_INVALID_TSS, exception_fatal);
-    handler_tables::install_panic(EXCEPTION_SEGMENT_NOT_PRES, exception_fatal);
-    handler_tables::install_panic(EXCEPTION_STACK_FAULT, exception_fatal);
+    handler_tables::install_panic(EXCEPTION_SEGMENT_NOT_PRES, exception_segment);
+    handler_tables::install_panic(EXCEPTION_STACK_FAULT, exception_segment);
     handler_tables::install_panic(EXCEPTION_MACHINE_CHECK, exception_fatal);
 
-    handler_tables::install_panic(EXCEPTION_DEBUG, exception_nonfatal);
+    handler_tables::install_panic(EXCEPTION_DEBUG, exception_debug);
     handler_tables::install_panic(EXCEPTION_BREAKPOINT, exception_nonfatal);
     handler_tables::install_panic(EXCEPTION_OVERFLOW, exception_nonfatal);
     handler_tables::install_panic(EXCEPTION_BOUND_RANGE, exception_nonfatal);
-    handler_tables::install_panic(EXCEPTION_FPU_ERROR, exception_nonfatal);
-    handler_tables::install_panic(EXCEPTION_ALIGNMENT_CHECK, exception_nonfatal);
-    handler_tables::install_panic(EXCEPTION_SIMD_FP_EXCEPTION, exception_nonfatal);
+    handler_tables::install_panic(EXCEPTION_FPU_ERROR, exception_floating_point);
+    handler_tables::install_panic(EXCEPTION_ALIGNMENT_CHECK, exception_alignment_check);
+    handler_tables::install_panic(EXCEPTION_SIMD_FP_EXCEPTION, exception_floating_point);
 
     handler_tables::install_panic(EXCEPTION_INVALID_OPCODE, exception_invalid_opcode);
     handler_tables::install_panic(EXCEPTION_DEVICE_NOT_AVAIL, exception_device_not_available);

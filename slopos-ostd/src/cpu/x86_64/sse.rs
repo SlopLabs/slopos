@@ -7,6 +7,8 @@ pub fn enable_sse() {
     cr0 &= !Cr0Flags::EM.bits();
     cr0 &= !Cr0Flags::TS.bits();
     cr0 |= Cr0Flags::MP.bits();
+    // Clear, an x87 error is an external interrupt nobody takes, not #MF.
+    cr0 |= Cr0Flags::NE.bits();
     write_cr0(cr0);
 
     let mut cr4 = read_cr4();

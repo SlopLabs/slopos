@@ -85,6 +85,7 @@ kernel	slopos_boot::tests::shutdown_tests::test_task_shutdown_skips_current
 kernel	slopos_boot::tests::shutdown_tests::test_task_terminate_idempotent
 kernel	slopos_boot::tests::unwind_index_tests::test_unwind_index_is_present
 kernel	slopos_boot::tests::unwind_index_tests::test_unwind_lookup_is_indexed
+kernel	slopos_boot::tests::user_fault_tests::test_a_program_s_cpu_fault_ends_the_program_alone
 kernel	slopos_boot::tests::user_trap_stack_tests::test_deep_user_trap_spares_the_round_trip
 kernel	slopos_boot::tests::user_trap_stack_tests::test_round_trip_publishes_its_context_with_interrupts_off
 kernel	slopos_boot::tests::watchdog_tests::test_a_wedged_cpu_is_reported_and_survives

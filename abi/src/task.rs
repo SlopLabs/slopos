@@ -309,6 +309,12 @@ pub enum TaskFaultReason {
     /// the killer, answers a user copy's `EFAULT` or fails a signal frame's
     /// push into `SIGSEGV`.
     UserOom = 5,
+    /// An integer division or an unmasked floating-point exception.
+    UserArith = 6,
+    /// A stack or segment fault, or a misaligned access under `RFLAGS.AC`.
+    UserBus = 7,
+    /// A debug trap: `RFLAGS.TF` or `int1`.
+    UserTrap = 8,
 }
 
 impl TaskFaultReason {
@@ -327,6 +333,9 @@ impl TaskFaultReason {
             3 => Self::UserUd,
             4 => Self::UserDeviceNa,
             5 => Self::UserOom,
+            6 => Self::UserArith,
+            7 => Self::UserBus,
+            8 => Self::UserTrap,
             _ => Self::None,
         }
     }

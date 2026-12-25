@@ -67,19 +67,16 @@ fn wait_for_exit(pid: u32) -> Option<ExitInfo> {
     task_consume_zombie(pid).or_else(|| task_peek_exit_info(pid))
 }
 
-/// Every trap the probe takes from user mode fills 16 KiB of stack below
-/// itself, as a deep fault or IRQ chain would; the probe must still exit 0.
-pub fn test_deep_user_trap_spares_the_round_trip() -> TestResult {
-    assert_test!(
-        install_static_program(PROGRAM_PATH, &CODE),
-        "could not write the probe program"
-    );
-    // Parented here, so the probe stays a zombie until this test reaps it.
+/// Run `code` as a program until it ends, and reap it.
+pub(super) fn run_probe(path: &[u8], code: &[u8]) -> Option<ExitInfo> {
+    if !install_static_program(path, code) {
+        klog_info!("PROBE: could not write the program");
+        return None;
+    }
+    // Parented here, so the probe stays a zombie until it is reaped.
     let parent = Current::get().map_or(INVALID_TASK_ID, |current| current.id());
-    DEEP_TRAPS.store(0, Ordering::Relaxed);
-    ARMED.store(true, Ordering::Release);
     let spawned = spawn_program_with_attrs(
-        PROGRAM_PATH,
+        path,
         None,
         None,
         TaskPriority::Normal,
@@ -94,8 +91,17 @@ pub fn test_deep_user_trap_spares_the_round_trip() -> TestResult {
         parent,
     );
     let exit = spawned.ok().and_then(wait_for_exit);
+    let _ = vfs_unlink(path);
+    exit
+}
+
+/// Every trap the probe takes from user mode fills 16 KiB of stack below
+/// itself, as a deep fault or IRQ chain would; the probe must still exit 0.
+pub fn test_deep_user_trap_spares_the_round_trip() -> TestResult {
+    DEEP_TRAPS.store(0, Ordering::Relaxed);
+    ARMED.store(true, Ordering::Release);
+    let exit = run_probe(PROGRAM_PATH, &CODE);
     ARMED.store(false, Ordering::Release);
-    let _ = vfs_unlink(PROGRAM_PATH);
 
     let Some(exit) = exit else {
         klog_info!("USER_TRAP_STACK: the probe did not run to an exit");

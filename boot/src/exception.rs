@@ -136,52 +136,103 @@ pub(crate) fn frame_exception_name(frame: *mut InterruptFrame) -> &'static str {
     slopos_ostd::arch::x86_64::exception::get_exception_name(vector)
 }
 
-pub(crate) fn exception_invalid_opcode(frame: *mut InterruptFrame) {
+/// End the program whose instruction raised `frame`. `false` for a frame of
+/// the kernel's own, which stays the caller's to report.
+fn end_faulting_program(
+    frame: *mut InterruptFrame,
+    reason: TaskFaultReason,
+    detail: &'static [u8],
+) -> bool {
     let frame_anchor = ();
-    if let Some(f) = InterruptFrame::from_ptr(&frame_anchor, frame) {
-        if in_user(f) {
-            terminate_user_task(
-                TaskFaultReason::UserUd,
-                f,
-                cpu::read_cr2(),
-                cstr_from_bytes(b"invalid opcode in user mode\0"),
-            );
-            return;
+    match InterruptFrame::from_ptr(&frame_anchor, frame) {
+        Some(f) if in_user(f) => {
+            terminate_user_task(reason, f, cpu::read_cr2(), cstr_from_bytes(detail));
+            true
         }
+        _ => false,
     }
-    exception_fatal(frame);
+}
+
+pub(crate) fn exception_divide_error(frame: *mut InterruptFrame) {
+    if !end_faulting_program(
+        frame,
+        TaskFaultReason::UserArith,
+        b"divide error in user mode\0",
+    ) {
+        exception_fatal(frame);
+    }
+}
+
+/// #NP and #SS.
+pub(crate) fn exception_segment(frame: *mut InterruptFrame) {
+    if !end_faulting_program(
+        frame,
+        TaskFaultReason::UserBus,
+        b"segment fault in user mode\0",
+    ) {
+        exception_fatal(frame);
+    }
+}
+
+/// #MF and #XM.
+pub(crate) fn exception_floating_point(frame: *mut InterruptFrame) {
+    if !end_faulting_program(
+        frame,
+        TaskFaultReason::UserArith,
+        b"unmasked floating-point exception in user mode\0",
+    ) {
+        exception_nonfatal(frame);
+    }
+}
+
+pub(crate) fn exception_alignment_check(frame: *mut InterruptFrame) {
+    if !end_faulting_program(
+        frame,
+        TaskFaultReason::UserBus,
+        b"alignment check in user mode\0",
+    ) {
+        exception_nonfatal(frame);
+    }
+}
+
+pub(crate) fn exception_debug(frame: *mut InterruptFrame) {
+    if !end_faulting_program(
+        frame,
+        TaskFaultReason::UserTrap,
+        b"debug trap in user mode\0",
+    ) {
+        exception_nonfatal(frame);
+    }
+}
+
+pub(crate) fn exception_invalid_opcode(frame: *mut InterruptFrame) {
+    if !end_faulting_program(
+        frame,
+        TaskFaultReason::UserUd,
+        b"invalid opcode in user mode\0",
+    ) {
+        exception_fatal(frame);
+    }
 }
 
 pub(crate) fn exception_device_not_available(frame: *mut InterruptFrame) {
-    let frame_anchor = ();
-    if let Some(f) = InterruptFrame::from_ptr(&frame_anchor, frame) {
-        if in_user(f) {
-            terminate_user_task(
-                TaskFaultReason::UserDeviceNa,
-                f,
-                cpu::read_cr2(),
-                cstr_from_bytes(b"device not available in user mode\0"),
-            );
-            return;
-        }
+    if !end_faulting_program(
+        frame,
+        TaskFaultReason::UserDeviceNa,
+        b"device not available in user mode\0",
+    ) {
+        exception_nonfatal(frame);
     }
-    exception_nonfatal(frame);
 }
 
 pub(crate) fn exception_general_protection(frame: *mut InterruptFrame) {
-    let frame_anchor = ();
-    if let Some(f) = InterruptFrame::from_ptr(&frame_anchor, frame) {
-        if in_user(f) {
-            terminate_user_task(
-                TaskFaultReason::UserGp,
-                f,
-                cpu::read_cr2(),
-                cstr_from_bytes(b"general protection from user mode\0"),
-            );
-            return;
-        }
+    if !end_faulting_program(
+        frame,
+        TaskFaultReason::UserGp,
+        b"general protection from user mode\0",
+    ) {
+        exception_fatal(frame);
     }
-    exception_fatal(frame);
 }
 
 pub(crate) fn exception_page_fault(frame: *mut InterruptFrame) {

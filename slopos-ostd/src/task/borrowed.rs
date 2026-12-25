@@ -24,6 +24,9 @@ pub const fn fault_signal_for(reason: TaskFaultReason) -> u8 {
     match reason {
         TaskFaultReason::UserOom => slopos_abi::signal::SIGKILL,
         TaskFaultReason::UserUd => slopos_abi::signal::SIGILL,
+        TaskFaultReason::UserArith => slopos_abi::signal::SIGFPE,
+        TaskFaultReason::UserBus => slopos_abi::signal::SIGBUS,
+        TaskFaultReason::UserTrap => slopos_abi::signal::SIGTRAP,
         _ => slopos_abi::signal::SIGSEGV,
     }
 }

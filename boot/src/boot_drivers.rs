@@ -150,6 +150,7 @@ fn boot_step_apic_setup_fn(ctx: &mut BootCtx<'_, BspInit>) {
 
 fn boot_step_xsave_setup_fn(_ctx: &mut BootCtx<'_, BspInit>) {
     klog_debug!("Detecting XSAVE support...");
+    slopos_ostd::cpu::x86_64::enable_sse();
     slopos_ostd::cpu::x86_64::xsave::init();
     slopos_sched::task_struct::validate_fpu_state_size();
 }
