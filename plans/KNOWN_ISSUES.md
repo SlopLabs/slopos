@@ -103,11 +103,12 @@ spinning past a threshold; and record the owning CPU on the task so
 A clean file page a process has mapped stays pinned until it is unmapped, so
 the file map's per-process share — an eighth of usable memory — bounds what one
 process may map. The debug tests kernel's link exceeds 4 GiB's share:
-`pinnedbytes` peaks at exactly the cap, `rust-lld` takes a refused file-page
-fault and dies, and the filesystem it was writing remounts read-only. The
-self-hosting checks and `just boot` run at 6G for that reason. Reclaiming clean
-mapped pages under pressure lifts the bound; a refused fault in one process
-should also stop failing a whole mount.
+`pinnedbytes` peaks at exactly the cap, and `rust-lld` takes a refused
+file-page fault and dies. The self-hosting checks and `just boot` run at 6G for
+that reason. Reclaiming clean mapped pages under pressure lifts the bound. The
+filesystem it was writing also went read-only when this was found; a memory
+shortage, a kill and a failed read no longer do that, but the link has not been
+run at 4G since.
 
 ---
 

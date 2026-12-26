@@ -52,7 +52,12 @@ pub enum Ext4Error {
     /// that latched would let any process take the filesystem read-only.
     InvalidRange,
     UnsupportedIndirection,
+    /// The device refused a write or a flush, or answered a read with bytes
+    /// known to be wrong.
     DeviceError,
+    /// The device could not answer a read. The request fails and nothing else
+    /// does: nothing was changed, and the blocks beside it may read well.
+    ReadFault,
     DirectoryFormat,
     NotDirectory,
     NotFile,
@@ -69,8 +74,8 @@ pub enum Ext4Error {
     /// A rename would splice a directory into its own subtree, detaching it
     /// and everything under it from the root.
     InvalidPath,
-    /// The requester was killed, leaving nothing with the device that can
-    /// change the image.
+    /// The requester was killed. A write it left with the device lands before
+    /// any later one or not at all, so whoever still owes it writes it again.
     Interrupted,
     /// A structure's `metadata_csum` checksum does not match its contents.
     BadChecksum,
@@ -79,7 +84,7 @@ pub enum Ext4Error {
 impl From<BlockDeviceError> for Ext4Error {
     fn from(err: BlockDeviceError) -> Self {
         match err {
-            BlockDeviceError::Interrupted => Self::Interrupted,
+            BlockDeviceError::Interrupted | BlockDeviceError::Abandoned => Self::Interrupted,
             // Short of memory for a request is not damage to the image, and
             // must not remount it read-only.
             BlockDeviceError::OutOfMemory => Self::OutOfMemory,
@@ -89,6 +94,18 @@ impl From<BlockDeviceError> for Ext4Error {
 }
 
 impl Ext4Error {
+    /// A read's failure. A block past the device's end or failing its
+    /// attested hash is damage; one the device could not deliver is not.
+    pub(crate) fn reading(err: BlockDeviceError) -> Self {
+        match err {
+            BlockDeviceError::OutOfBounds | BlockDeviceError::IntegrityFailure => Self::DeviceError,
+            err => match Self::from(err) {
+                Self::DeviceError => Self::ReadFault,
+                other => other,
+            },
+        }
+    }
+
     /// Whether this error means the *image or the device* is wrong, rather
     /// than the caller.
     ///
@@ -308,8 +325,11 @@ impl<'t, 'a> Ext4Txn<'t, 'a> {
                 .cache
                 .sync_log(device)
                 .and_then(|()| self.fs.write_orphan_head_now());
-            if published.is_err() {
-                self.fs.corruption_seen = true;
+            match published {
+                Ok(()) => {}
+                Err(e) if e.is_corruption() => self.fs.corruption_seen = true,
+                // The next pass writes the head with the free counts.
+                Err(_) => self.fs.superblock_dirty = true,
             }
         }
         Ok(())
@@ -329,12 +349,13 @@ impl Drop for Ext4Txn<'_, '_> {
             // The orphan head may be on the device already, out of the cache rollback's reach,
             // naming an inode whose zeroing rolled back. Best-effort: a destructor cannot fail.
             self.fs.take_pending_orphan_head();
+            let mut head_owed = false;
             if self.fs.superblock.last_orphan != self.superblock.last_orphan {
                 self.fs.superblock.last_orphan = self.superblock.last_orphan;
-                let _ = self.fs.write_orphan_head_now();
+                head_owed = self.fs.write_orphan_head_now().is_err();
             }
             self.fs.superblock = self.superblock;
-            self.fs.superblock_dirty = self.superblock_dirty;
+            self.fs.superblock_dirty = self.superblock_dirty || head_owed;
             self.fs.in_transaction = false;
         }
     }
@@ -623,12 +644,17 @@ impl<'a> Ext4Fs<'a> {
         if self.superblock.has_journal() && self.cache.journal().is_none() {
             return Err(Ext4Error::ReadOnly);
         }
+        let unstamped = (self.superblock.feature_incompat, self.superblock.state);
         if self.cache.journal().is_some() {
             self.superblock.feature_incompat |= incompat::RECOVER;
         } else {
             self.superblock.state = EXT4_ERROR_FS;
         }
-        self.write_superblock_state(mounting)?;
+        if let Err(e) = self.write_superblock_state(mounting) {
+            // Not known to be on the medium, so the next operation stamps again.
+            (self.superblock.feature_incompat, self.superblock.state) = unstamped;
+            return Err(e);
+        }
         let device = self.device;
         match self.cache.journal_mut() {
             Some(journal) => journal.set_live(true, device),
@@ -663,7 +689,7 @@ impl<'a> Ext4Fs<'a> {
         let mut sb_buf = [0u8; 1024];
         self.device
             .read_at(1024, &mut sb_buf)
-            .map_err(Ext4Error::from)?;
+            .map_err(Ext4Error::reading)?;
         Ok(ondisk::SuperblockBookkeeping::parse(&sb_buf))
     }
 
@@ -677,7 +703,7 @@ impl<'a> Ext4Fs<'a> {
         let mut sb_buf = [0u8; 1024];
         self.device
             .read_at(1024, &mut sb_buf)
-            .map_err(Ext4Error::from)?;
+            .map_err(Ext4Error::reading)?;
         self.superblock.encode_mutable_fields(&mut sb_buf);
         sb_buf[58..60].copy_from_slice(&self.superblock.state.to_le_bytes());
         sb_buf[96..100].copy_from_slice(&self.superblock.feature_incompat.to_le_bytes());
@@ -2619,7 +2645,7 @@ impl<'a> Ext4Fs<'a> {
         let mut sb_buf = [0u8; 1024];
         self.device
             .read_at(1024, &mut sb_buf)
-            .map_err(Ext4Error::from)?;
+            .map_err(Ext4Error::reading)?;
         sb_buf[S_LAST_ORPHAN_OFF..S_LAST_ORPHAN_OFF + 4]
             .copy_from_slice(&self.superblock.last_orphan.to_le_bytes());
         ondisk::seal_superblock(&mut sb_buf);
@@ -3095,7 +3121,7 @@ impl<'a> Ext4Fs<'a> {
         let mut sb_buf = [0u8; 1024];
         self.device
             .read_at(1024, &mut sb_buf)
-            .map_err(Ext4Error::from)?;
+            .map_err(Ext4Error::reading)?;
         self.superblock.encode_mutable_fields(&mut sb_buf);
         ondisk::SuperblockBookkeeping::stamp_write(&mut sb_buf, time::now_unix_opt());
         ondisk::seal_superblock(&mut sb_buf);

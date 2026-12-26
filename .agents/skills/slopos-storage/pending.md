@@ -1,0 +1,18 @@
+# Not yet in the docs
+
+- **A read the device cannot answer fails its request, not the mount.** It is
+  `EIO` to whoever asked (`Ext4Error::ReadFault`). What turns a mount
+  read-only is a write or a flush the device refuses, a structure that fails
+  its own check, a block past the device's end, or a verity mismatch. A
+  journal block that cannot be read counts too: it may be the only copy.
+- **A kill is never damage.** A write whose requester was killed stays owed
+  and is written again: the block layer lands the first ahead of it or not at
+  all. So a step that records a write as done does it after the write, and
+  one that failed leaves "unknown", never "done" (the in-use stamp, the
+  journal superblock). The one exception is closing a transaction written
+  straight through, whose half-written end no retry can repair.
+- A page fault whose read-around fails reads its own page alone before it
+  gives up.
+- Pages to bring up: `architecture/filesystem` (the table under "When a disk
+  mounts read-only"), `architecture/storage` ("Disks that come and go": a
+  pulled stick turns read-only at its first failed write, not at a read).

@@ -1986,7 +1986,7 @@ fn ext4_error_to_vfs(e: Ext4Error) -> VfsError {
         // The caller's argument, not the image: `EINVAL`, and no latch.
         Ext4Error::InvalidRange => VfsError::InvalidArgument,
         Ext4Error::UnsupportedIndirection => VfsError::NotSupported,
-        Ext4Error::DeviceError => VfsError::IoError,
+        Ext4Error::DeviceError | Ext4Error::ReadFault => VfsError::IoError,
         Ext4Error::DirectoryFormat => VfsError::IoError,
         Ext4Error::NotDirectory => VfsError::NotDirectory,
         Ext4Error::NotFile => VfsError::NotFile,

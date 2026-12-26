@@ -841,7 +841,16 @@ fn fill_window(
         fill.truncate(1);
         first = page_index;
     }
-    let filled = fill.read(missing.fs, missing.inode, first * PAGE_SIZE)?;
+    let filled = match fill.read(missing.fs, missing.inode, first * PAGE_SIZE) {
+        // The fault asked for one page; an unreadable one beside it is not its
+        // failure.
+        Err(_) if fill.len > 1 => {
+            fill.truncate(1);
+            first = page_index;
+            fill.read(missing.fs, missing.inode, first * PAGE_SIZE)?
+        }
+        filled => filled?,
+    };
     publish_read(map, first, page_index, fill.publish(filled)?)
 }
 

@@ -1203,6 +1203,7 @@ pub fn test_ext4_read_file_not_regular() -> TestResult {
 
 pub fn test_ext4_device_read_error() -> TestResult {
     let device = FailingBlockDevice::new(4096).with_read_fail();
+    // A mount that cannot read the superblock has nothing to go on without.
     let result = Ext4Fs::mount_params(&device);
     match result {
         Err(Ext4Error::DeviceError) => TestResult::Pass,

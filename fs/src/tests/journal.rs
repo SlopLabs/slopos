@@ -50,6 +50,23 @@ static PROBE_REFUSE_READ_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 /// medium. Zero is disarmed.
 static PROBE_DROP_IN: AtomicUsize = AtomicUsize::new(0);
 
+/// Counts writes and flushes down to the one whose requester is killed while
+/// the device holds it. Zero is disarmed.
+static PROBE_KILL_IN: AtomicUsize = AtomicUsize::new(0);
+/// Whether the write of a killed requester reaches the medium all the same.
+static PROBE_KILL_LANDS: AtomicBool = AtomicBool::new(false);
+/// Every read answers a device fault.
+static PROBE_READS_FAULT: AtomicBool = AtomicBool::new(false);
+
+/// Whether this request is the one [`PROBE_KILL_IN`] was counting down to.
+fn probe_killed() -> bool {
+    let left = PROBE_KILL_IN.load(Ordering::Relaxed);
+    if left != 0 {
+        PROBE_KILL_IN.store(left - 1, Ordering::Relaxed);
+    }
+    left == 1
+}
+
 /// Counts writes, and can be made to refuse writes or reads part-way through a
 /// test.
 /// Refusing only once armed is what the retraction test needs: the log must
@@ -67,6 +84,8 @@ impl ProbeDevice {
         PROBE_INTERRUPTS.store(false, Ordering::Relaxed);
         PROBE_REFUSE_READ_AT.store(u64::MAX, Ordering::Relaxed);
         PROBE_DROP_IN.store(0, Ordering::Relaxed);
+        PROBE_KILL_IN.store(0, Ordering::Relaxed);
+        PROBE_READS_FAULT.store(false, Ordering::Relaxed);
         Self { inner }
     }
 }
@@ -75,6 +94,9 @@ impl BlockDevice for ProbeDevice {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BlockDeviceError> {
         if PROBE_INTERRUPTS.load(Ordering::Relaxed) {
             return Err(BlockDeviceError::Interrupted);
+        }
+        if PROBE_READS_FAULT.load(Ordering::Relaxed) {
+            return Err(BlockDeviceError::DeviceFault);
         }
         let armed = PROBE_REFUSE_READ_AT.load(Ordering::Relaxed);
         if (offset..offset + buffer.len() as u64).contains(&armed)
@@ -90,6 +112,12 @@ impl BlockDevice for ProbeDevice {
     fn write_at(&self, offset: u64, buffer: &[u8]) -> Result<(), BlockDeviceError> {
         if PROBE_REFUSES.load(Ordering::Relaxed) {
             return Err(BlockDeviceError::InvalidBuffer);
+        }
+        if probe_killed() {
+            if PROBE_KILL_LANDS.load(Ordering::Relaxed) {
+                self.inner.write_at(offset, buffer)?;
+            }
+            return Err(BlockDeviceError::Abandoned);
         }
         let drop_in = PROBE_DROP_IN.load(Ordering::Relaxed);
         if drop_in != 0 {
@@ -114,6 +142,9 @@ impl BlockDevice for ProbeDevice {
 
     fn flush(&self) -> Result<(), BlockDeviceError> {
         PROBE_FLUSHES.fetch_add(1, Ordering::Relaxed);
+        if probe_killed() {
+            return Err(BlockDeviceError::Interrupted);
+        }
         Ok(())
     }
 }
@@ -517,6 +548,184 @@ fn killed_read_body(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+/// A read the device cannot answer fails the request that made it, and the
+/// mount goes on writing.
+pub fn test_ext4_failed_read_is_not_damage() -> TestResult {
+    let Some(image) = journal_image() else {
+        return TestResult::Skipped;
+    };
+    let device = ProbeDevice::new(image);
+    match with_log(&device, failed_read_body) {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => fail!("{}", msg),
+    }
+}
+
+fn failed_read_body(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
+    attach(fs)?;
+    let ino = fs.create_file(2, b"kept.txt").map_err(|_| "create")?;
+    fs.write_file(ino, 0, PAYLOAD).map_err(|_| "write")?;
+    fs.sync().map_err(|_| "sync")?;
+
+    let mut buf = [0u8; 64];
+    fs.cache_drop_clean_for_test();
+    PROBE_READS_FAULT.store(true, Ordering::Relaxed);
+    let read = fs.read_file(ino, 0, &mut buf);
+    let read = fs.note_result(read);
+    let created = fs.create_file(2, b"refused.txt");
+    let created = fs.note_result(created);
+    PROBE_READS_FAULT.store(false, Ordering::Relaxed);
+    if read != Err(Ext4Error::ReadFault) || created.is_ok() {
+        return Err("an operation went ahead on blocks it could not read");
+    }
+    if fs.corruption_seen() {
+        return Err("a failed read latched the mount as damaged");
+    }
+
+    let n = fs
+        .read_file(ino, 0, &mut buf)
+        .map_err(|_| "read once the device answers")?;
+    if &buf[..n] != PAYLOAD {
+        return Err("the reread holds the wrong bytes");
+    }
+    if fs.resolve_path(b"/refused.txt").is_ok() {
+        return Err("the refused create left its name behind");
+    }
+    fs.create_file(2, b"after.txt")
+        .map_err(|_| "create once the device answers")?;
+    fs.sync().map_err(|_| "sync once the device answers")
+}
+
+slopos_testing::stest!(name = test_ext4_failed_read_is_not_damage, suite = fs);
+
+/// A requester killed at any write or flush costs its own request and nothing
+/// else: the mount goes on, and a crash after that still finds everything a
+/// commit reported durable.
+///
+/// Exhaustive over the workload's requests, each with the killed write landed
+/// and not. What it guards is every step that records a write as done.
+pub fn test_ext4_kill_at_every_write_keeps_the_mount() -> TestResult {
+    let Some(image) = journal_image() else {
+        return TestResult::Skipped;
+    };
+    let device = ProbeDevice::new(image);
+    let mut pristine = KVec::<u8>::new();
+    if device
+        .inner
+        .with_buffer_mut(|buf| pristine.extend_from_slice(buf))
+        .is_err()
+    {
+        return fail!("out of memory");
+    }
+    for lands in [true, false] {
+        let mut at = 1usize;
+        loop {
+            device
+                .inner
+                .with_buffer_mut(|buf| buf.copy_from_slice(pristine.as_slice()));
+            PROBE_KILL_LANDS.store(lands, Ordering::Relaxed);
+            KILL_AT.store(at, Ordering::Relaxed);
+            if let Err(msg) = with_log(&device, killed_writer_body) {
+                return fail!("killed at request {} (landed: {}): {}", at, lands, msg);
+            }
+            let reached = PROBE_KILL_IN.swap(0, Ordering::Relaxed) == 0;
+            if let Err(msg) = with_log(&device, after_the_kill_body) {
+                return fail!(
+                    "crashed after a kill at request {} (landed: {}): {}",
+                    at,
+                    lands,
+                    msg
+                );
+            }
+            if !reached {
+                break;
+            }
+            at += 1;
+        }
+        if at < 20 {
+            return fail!("the workload made only {} requests", at);
+        }
+    }
+    TestResult::Pass
+}
+
+/// Which request [`killed_writer_body`] arms, once its mount is up.
+static KILL_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// `f`, and once more if a kill stopped it: whoever comes next asks again.
+fn past_a_kill<R>(
+    fs: &mut Ext4Fs<'_>,
+    f: &dyn Fn(&mut Ext4Fs<'_>) -> Result<R, Ext4Error>,
+) -> Result<R, Ext4Error> {
+    let first = f(fs);
+    match fs.note_result(first) {
+        Err(Ext4Error::Interrupted) => f(fs),
+        other => other,
+    }
+}
+
+/// A kill is the only failure `result` may hold, and nobody asks again.
+fn killed_or_done(fs: &mut Ext4Fs<'_>, result: Result<(), Ext4Error>) -> Result<(), &'static str> {
+    match fs.note_result(result) {
+        Ok(()) | Err(Ext4Error::Interrupted) => Ok(()),
+        Err(_) => Err("a kill came back as another failure"),
+    }
+}
+
+fn killed_writer_body(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
+    attach(fs)?;
+    PROBE_KILL_IN.store(KILL_AT.load(Ordering::Relaxed), Ordering::Relaxed);
+
+    let one = past_a_kill(fs, &|fs| fs.create_file(2, b"one.txt")).map_err(|_| "create one")?;
+    past_a_kill(fs, &|fs| fs.write_file(one, 0, PAYLOAD)).map_err(|_| "write one")?;
+    past_a_kill(fs, &|fs| fs.commit_log()).map_err(|_| "commit one")?;
+
+    // The check point that empties the log, not asked for again, then an
+    // operation that has to find a log it can append to.
+    let synced = fs.sync();
+    killed_or_done(fs, synced)?;
+    let two = past_a_kill(fs, &|fs| fs.create_file(2, b"two.txt")).map_err(|_| "create two")?;
+    past_a_kill(fs, &|fs| fs.write_file(two, 0, PAYLOAD)).map_err(|_| "write two")?;
+    past_a_kill(fs, &|fs| fs.commit_log()).map_err(|_| "commit two")?;
+
+    // The at-rest mark and the stamp that takes it back.
+    past_a_kill(fs, &|fs| fs.sync()).map_err(|_| "sync")?;
+    let rested = fs.mark_clean();
+    killed_or_done(fs, rested)?;
+    let three =
+        past_a_kill(fs, &|fs| fs.create_file(2, b"three.txt")).map_err(|_| "create three")?;
+    past_a_kill(fs, &|fs| fs.write_file(three, 0, PAYLOAD)).map_err(|_| "write three")?;
+    past_a_kill(fs, &|fs| fs.commit_log()).map_err(|_| "commit three")?;
+
+    if fs.corruption_seen() {
+        return Err("a killed requester latched the mount as damaged");
+    }
+    Ok(())
+}
+
+fn after_the_kill_body(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
+    match fs.attach_journal() {
+        Ok(Some(_)) => {}
+        _ => return Err("the journal was not replayed"),
+    }
+    for path in [&b"/one.txt"[..], b"/two.txt", b"/three.txt"] {
+        let ino = fs
+            .resolve_path(path)
+            .map_err(|_| "a durable file is gone")?;
+        let mut buf = [0u8; 64];
+        let n = fs.read_file(ino, 0, &mut buf).map_err(|_| "read")?;
+        if &buf[..n] != PAYLOAD {
+            return Err("a durable file holds the wrong bytes");
+        }
+    }
+    Ok(())
+}
+
+slopos_testing::stest!(
+    name = test_ext4_kill_at_every_write_keeps_the_mount,
+    suite = fs
+);
 
 pub fn test_ext4_rename_fails_when_the_target_lookup_does() -> TestResult {
     let Some(image) = journal_image() else {

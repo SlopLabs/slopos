@@ -57,7 +57,7 @@ pub fn read_file(
                 let span = out.contiguous();
                 if span.len() >= len {
                     let span = &mut span[..len];
-                    device.read_at(at, span).map_err(Ext4Error::from)?;
+                    device.read_at(at, span).map_err(Ext4Error::reading)?;
                     cache.install_clean_run(phys, span, owner);
                     out.advance(len);
                 } else {
@@ -97,7 +97,7 @@ fn read_run_scattered(
     let mut staged = slopos_ostd::KVec::<u8>::zeroed(len).map_err(|_| Ext4Error::OutOfMemory)?;
     device
         .read_at(at, staged.as_mut_slice())
-        .map_err(Ext4Error::from)?;
+        .map_err(Ext4Error::reading)?;
     cache.install_clean_run(phys, staged.as_slice(), owner);
     out.put(staged.as_slice());
     Ok(())

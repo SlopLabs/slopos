@@ -164,6 +164,17 @@ impl From<Ext4Error> for AttachError {
     }
 }
 
+/// What the journal superblock on the medium says of the log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogState {
+    /// `s_start` is zero: nothing to replay.
+    Empty,
+    /// `s_start` names the log, and every record counts from there.
+    Live,
+    /// Its last write did not finish, so it says either.
+    Unsettled,
+}
+
 #[derive(slopos_ostd::SlotFields)]
 pub struct Journal {
     /// Home block of each journal block the log uses. `slots[0]` is the
@@ -221,8 +232,8 @@ pub struct Journal {
     /// Sequence of the transaction at `first`: what the journal superblock
     /// names while the log is live.
     base_seq: u32,
-    /// The journal superblock says the log is live (`s_start` nonzero).
-    live: bool,
+    /// What the journal superblock says of the log.
+    state: LogState,
     /// Bumped by every [`Self::reset`]. A writeback pass records it, so a
     /// pass resumed after another emptied and refilled the log cannot mistake
     /// its own slot indices for the new generation's.
@@ -576,7 +587,7 @@ impl Journal {
                 write_field!(slot, head, first);
                 write_field!(slot, seq, 1);
                 write_field!(slot, base_seq, 1);
-                write_field!(slot, live, false);
+                write_field!(slot, state, LogState::Empty);
                 write_field!(slot, generation, 0);
                 write_field!(slot, restores, 0);
                 write_field!(slot, op_head, first);
@@ -1275,6 +1286,11 @@ impl Journal {
     /// Written through: the revokes, a flush behind everything the
     /// transaction is made of, then the commit block. `with_open` takes the
     /// open operation's revokes too, which it may only when closing itself.
+    ///
+    /// A block of the close that fails leaves the log's end unknown: a commit
+    /// may have landed for an operation being rolled back, and a slot left
+    /// unwritten ends a replay short of what follows it. So whatever stopped
+    /// it, even a kill, counts against the device.
     fn close_transaction_direct(
         &mut self,
         device: &dyn BlockDevice,
@@ -1287,16 +1303,25 @@ impl Journal {
                 j.committed_revokes()
             }
         };
+        let first = self.head;
         while pending(self) > 0 {
             if self.encode_revokes(with_open) > 0 {
                 let slot = self.reserve_slots(1, 1)?;
-                self.write_header_at(slot, device)?;
+                self.write_header_at(slot, device)
+                    .map_err(|_| Ext4Error::DeviceError)?;
             }
         }
         let slot = self.reserve_slots(1, 0)?;
-        self.flush(device)?;
+        if let Err(e) = self.flush(device) {
+            if slot != first {
+                return Err(Ext4Error::DeviceError);
+            }
+            self.head = slot;
+            return Err(e);
+        }
         self.encode_commit_block();
-        self.write_header_at(slot, device)?;
+        self.write_header_at(slot, device)
+            .map_err(|_| Ext4Error::DeviceError)?;
         self.committed_written = slot + 1;
         self.transaction_closed(slot);
         Ok(())
@@ -1484,11 +1509,23 @@ impl Journal {
         if self.written < self.head || self.has_unsealed() {
             return Err(Ext4Error::DeviceError);
         }
-        self.base_seq = self.seq;
-        self.write_superblock(device)?;
+        let state = match self.state {
+            LogState::Empty => LogState::Empty,
+            LogState::Live | LogState::Unsettled => LogState::Live,
+        };
+        let old = core::mem::replace(&mut self.base_seq, self.seq);
         // Durable before a slot is reused: a crash that lost this superblock
         // write would replay older copies over newer homes.
-        self.flush(device)?;
+        if let Err(e) = self
+            .write_superblock(state, device)
+            .and_then(|()| self.flush(device))
+        {
+            // The records stand, and the next one appended follows them: the
+            // stamp every operation starts with names the old start again.
+            self.base_seq = old;
+            self.state = LogState::Unsettled;
+            return Err(e);
+        }
         let first = self.first;
         self.head = first;
         self.op_head = first;
@@ -1512,31 +1549,44 @@ impl Journal {
     /// reads from `s_start` — or empty. The volume's `needs_recovery` flag is
     /// set before the log goes live and cleared after it goes empty.
     pub fn set_live(&mut self, live: bool, device: &dyn BlockDevice) -> Result<(), Ext4Error> {
-        if self.live == live {
+        let state = if live {
+            LogState::Live
+        } else {
+            LogState::Empty
+        };
+        if self.state == state {
             return Ok(());
         }
         if !live && !self.is_empty() {
             return Err(Ext4Error::DeviceError);
         }
-        self.live = live;
-        self.write_superblock(device)
+        self.write_superblock(state, device)
     }
 
     pub fn is_live(&self) -> bool {
-        self.live
+        self.state == LogState::Live
     }
 
     /// The journal superblock, naming where the log starts — `s_first` while
     /// live, zero while empty — and the sequence expected there.
-    fn write_superblock(&mut self, device: &dyn BlockDevice) -> Result<(), Ext4Error> {
-        let start = if self.live { self.first } else { 0 };
-        let sequence = if self.live { self.base_seq } else { self.seq };
+    fn write_superblock(
+        &mut self,
+        state: LogState,
+        device: &dyn BlockDevice,
+    ) -> Result<(), Ext4Error> {
+        let (sequence, start) = if state == LogState::Live {
+            (self.base_seq, self.first)
+        } else {
+            (self.seq, 0)
+        };
+        self.state = LogState::Unsettled;
         jbd2::set_log_state(self.jsb.as_mut_slice(), sequence, start);
         let offset = self.slot_offset(0)?;
         let bs = self.block_size as usize;
         device
             .write_at(offset, &self.jsb.as_slice()[..bs])
             .map_err(Ext4Error::from)?;
+        self.state = state;
         self.writes += 1;
         Ok(())
     }

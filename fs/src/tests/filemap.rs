@@ -8,6 +8,8 @@
 //! answers "is it on the device", which a re-read through the mount's own
 //! cache cannot.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use slopos_mm::vma_region::FileMapRef;
 use slopos_ostd::process::AccountId;
 use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, Mutex};
@@ -1739,6 +1741,9 @@ static SHORT_FS: ShortFs = ShortFs;
 
 const SHORT_FS_PAGES: usize = 3;
 
+/// The page [`ShortFs`] cannot read, as a bad sector under it.
+static SHORT_FS_BAD_PAGE: AtomicU64 = AtomicU64::new(u64::MAX);
+
 impl FileSystem for ShortFs {
     fn name(&self) -> &'static str {
         "ext4-filemap-short"
@@ -1762,6 +1767,11 @@ impl FileSystem for ShortFs {
     }
 
     fn read_pages(&self, inode: InodeId, offset: u64, pages: &mut [&mut [u8]]) -> VfsResult<usize> {
+        let first = offset / PAGE as u64;
+        if (first..first + pages.len() as u64).contains(&SHORT_FS_BAD_PAGE.load(Ordering::Relaxed))
+        {
+            return Err(VfsError::IoError);
+        }
         TEST_FS.read_pages(inode, offset, pages)
     }
 
@@ -1793,6 +1803,51 @@ impl FileSystem for ShortFs {
         TEST_FS.readdir(inode, offset, callback)
     }
 }
+
+/// A fault reads the pages around it in the same request. One of those being
+/// unreadable must not fail a page that reads well.
+pub fn test_filemap_fault_survives_an_unreadable_neighbour() -> TestResult {
+    if !ensure_mount() {
+        return slopos_testing::fail!("could not build the fixture image");
+    }
+    let inode = match seed_file(b"badpage", PAGE, 29) {
+        Ok(i) => i,
+        Err(why) => return slopos_testing::fail!("could not seed the fixture file: {}", why),
+    };
+    let reserved = filemap::reserve_range(
+        &SHORT_FS,
+        inode,
+        0,
+        SHORT_FS_PAGES as u32,
+        false,
+        AccountId::NONE,
+    );
+    let verdict = match reserved {
+        Ok(map) => {
+            SHORT_FS_BAD_PAGE.store(1, Ordering::Relaxed);
+            let good = filemap::fault_page_in_set(map, 0, false);
+            let bad = filemap::fault_page_in_set(map, 1, false);
+            SHORT_FS_BAD_PAGE.store(u64::MAX, Ordering::Relaxed);
+            let took = u32::from(good.is_ok()) + u32::from(bad.is_ok());
+            filemap::release(map, SHORT_FS_PAGES as u32 + took);
+            filemap::drain_pending();
+            match (good, bad) {
+                (Ok(_), Err(FileMapError::Io)) => TestResult::Pass,
+                (Err(e), _) => slopos_testing::fail!("the readable page failed: {:?}", e),
+                (_, bad) => slopos_testing::fail!("the unreadable page answered {:?}", bad),
+            }
+        }
+        Err(e) => slopos_testing::fail!("reserve_range refused: {:?}", e),
+    };
+    filemap::forget_inode(&SHORT_FS, inode);
+    drop_file(b"badpage");
+    verdict
+}
+
+slopos_testing::stest!(
+    name = test_filemap_fault_survives_an_unreadable_neighbour,
+    suite = fs
+);
 
 /// Frames the dirtying pass left holding [`STALE_BYTE`]: the pool the fill
 /// should draw its unscrubbed frames from.

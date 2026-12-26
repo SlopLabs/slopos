@@ -44,8 +44,7 @@ Daily use loses a day's work to any of these.
 | Work | Size | Why |
 |------|------|-----|
 | Limits that fit the machine | M | Fixed and never raisable: 4 GiB of address space and 256 descriptors a process; 1024 open files, 128 `AF_UNIX` sockets, 64 memfds and 64 TCP connections (4 a shard) a machine |
-| Clean mapped file pages are reclaimed | L | *(KI)* A large link dies and takes the filesystem read-only with it |
-| A refused page or one bad read is `EIO`, not a read-only root | M | `DeviceError` counts as corruption, on reads too (`fs/src/ext4/mod.rs`) |
+| Clean mapped file pages are reclaimed | L | *(KI)* A large link dies on a refused fault |
 | Damage is recorded on disk, checked before the root mounts, and shown | M | The latch is in memory: the next boot mounts read-write over known damage |
 | A missing input is a skip, not `ok` | S | `ci-suite` has no toolchain image and its rungs report `ok` with a reason, so self-hosting broke for six weeks unseen |
 | A gate for what SlopOS's own tools lack | S | A script the guest's build runs may name only programs and options the base or the toolchain has. Seconds, and it would have caught `sort -z` and `od` |

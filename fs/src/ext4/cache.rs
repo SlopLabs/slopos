@@ -1636,7 +1636,7 @@ impl BlockCache {
             let buffer = &mut entry.frame.as_bytes_mut()[..bs];
             match (logged, staged.as_ref()) {
                 (Some(log_slot), Some(journal)) => journal.read_slot(log_slot, device, buffer),
-                _ => device.read_at(home, buffer).map_err(Ext4Error::from),
+                _ => device.read_at(home, buffer).map_err(Ext4Error::reading),
             }
         };
         self.journal = staged;
