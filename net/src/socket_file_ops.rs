@@ -1,7 +1,7 @@
 use slopos_abi::Errno;
 use slopos_abi::file_ops::{FileKind, FileOps};
 use slopos_abi::io::{IO_STAGING_SIZE, IoBufRead, IoBufWrite};
-use slopos_abi::quota::ObjectRow;
+use slopos_abi::quota::{ObjectRow, TableSlot};
 use slopos_abi::syscall::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use slopos_ostd::KArc;
 use slopos_ostd::process::AccountId;
@@ -18,6 +18,8 @@ pub static SOCKET_FILE_OPS: SocketFileOps = SocketFileOps;
 struct SocketBacking {
     idx: u32,
     object_charge: Charge<ObjectRow>,
+    #[expect(dead_code, reason = "held for ownership; dropping it is the refund")]
+    slot_charge: Charge<TableSlot>,
 }
 
 slopos_ostd::charge_audit!(SocketBacking);
@@ -33,13 +35,17 @@ impl Drop for SocketBacking {
 /// Wrap ownership of a freshly-created AF_INET socket. On allocation
 /// failure the socket is closed before returning, so it cannot leak.
 pub fn socket_backing(idx: u32, account: AccountId) -> Option<KArc<dyn FileBacking>> {
-    let Ok(reservation) = try_charge::<ObjectRow>(account, 1) else {
+    let (Ok(row), Ok(slot)) = (
+        try_charge::<ObjectRow>(account, 1),
+        try_charge::<TableSlot>(account, 1),
+    ) else {
         let _ = socket::socket_close(idx);
         return None;
     };
     match KArc::try_new(SocketBacking {
         idx,
-        object_charge: Charge::commit(reservation),
+        object_charge: Charge::commit(row),
+        slot_charge: Charge::commit(slot),
     }) {
         Ok(backing) => Some(backing),
         Err(_) => {

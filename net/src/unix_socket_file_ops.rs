@@ -4,7 +4,7 @@
 use slopos_abi::Errno;
 use slopos_abi::file_ops::{FileKind, FileOps};
 use slopos_abi::io::{IO_STAGING_SIZE, IoBufRead, IoBufWrite};
-use slopos_abi::quota::ObjectRow;
+use slopos_abi::quota::{ObjectRow, TableSlot};
 use slopos_ostd::KArc;
 use slopos_ostd::process::AccountId;
 use slopos_ostd::process::quota::{Charge, FileBacking, try_charge};
@@ -21,6 +21,8 @@ pub static UNIX_SOCKET_FILE_OPS: UnixSocketFileOps = UnixSocketFileOps;
 struct UnixSocketBacking {
     handle: SocketHandle,
     object_charge: Charge<ObjectRow>,
+    #[expect(dead_code, reason = "held for ownership; dropping it is the refund")]
+    slot_charge: Charge<TableSlot>,
 }
 
 slopos_ostd::charge_audit!(UnixSocketBacking);
@@ -39,13 +41,17 @@ pub fn unix_socket_backing(
     handle: SocketHandle,
     account: AccountId,
 ) -> Option<KArc<dyn FileBacking>> {
-    let Ok(reservation) = try_charge::<ObjectRow>(account, 1) else {
+    let (Ok(row), Ok(slot)) = (
+        try_charge::<ObjectRow>(account, 1),
+        try_charge::<TableSlot>(account, 1),
+    ) else {
         let _ = unix_socket::unix_close(handle);
         return None;
     };
     match KArc::try_new(UnixSocketBacking {
         handle,
-        object_charge: Charge::commit(reservation),
+        object_charge: Charge::commit(row),
+        slot_charge: Charge::commit(slot),
     }) {
         Ok(backing) => Some(backing),
         Err(_) => {

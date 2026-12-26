@@ -74,6 +74,7 @@ post-kernel-tests	pages	539050
 post-kernel-tests	pinnedbytes	4
 post-kernel-tests	process	14
 post-kernel-tests	residentpages	2308
+post-kernel-tests	tableslot	5
 post-kernel-tests	task	9
 post-userland-tests	commitpages	193853
 post-userland-tests	custody	12
@@ -84,6 +85,7 @@ post-userland-tests	pages	1977053
 post-userland-tests	pinnedbytes	308
 post-userland-tests	process	271
 post-userland-tests	residentpages	160371
+post-userland-tests	tableslot	653
 post-userland-tests	task	2063
 
 # The charge path's cost, as ratios rather than cycle counts. A cycle

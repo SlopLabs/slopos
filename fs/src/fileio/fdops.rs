@@ -852,7 +852,7 @@ pub fn file_pipe_create(
 
     let pipe_handle = match pipe::alloc_slot(table.account()) {
         Some(h) => h,
-        None => return Errno::ENOMEM.raw() as _,
+        None => return Errno::ENFILE.raw() as _,
     };
 
     // Prime both ends before wrapping them, so every error path below is a

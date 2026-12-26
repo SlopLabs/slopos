@@ -3,8 +3,10 @@
 //! Slot occupancy and the generation counter are owned by the registry's
 //! `HandleTable`, not by the slot.
 
+use slopos_abi::quota::TableSlot;
 use slopos_fs::vfs::{SocketName, SocketNode};
 use slopos_ostd::process::Identity;
+use slopos_ostd::process::quota::ChargeSlot;
 
 use super::handle::SocketHandle;
 use super::pair::{PairHandle, PairSide};
@@ -50,6 +52,9 @@ pub(super) struct UnixSlot {
     /// A `bind()` is making this socket's node, so nothing else may change
     /// its state meanwhile.
     pub(super) binding: bool,
+    /// The place of a connection nobody has accepted yet, which its client
+    /// holds; one with a descriptor is its descriptor's to pay for.
+    pub(super) unaccepted: ChargeSlot<TableSlot>,
 }
 
 impl UnixSlot {
@@ -58,6 +63,7 @@ impl UnixSlot {
             state: SlotState::Created,
             nonblocking: false,
             binding: false,
+            unaccepted: ChargeSlot::empty(),
         }
     }
 

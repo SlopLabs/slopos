@@ -37,10 +37,13 @@ pub enum ResourceKind {
     /// mapping's whole extent at creation, an eagerly placed page as it
     /// lands. The root's ceiling is derived from usable RAM at boot.
     CommitPages = 9,
+    /// A place in a table the machine shares and cannot grow: the pipes, the
+    /// memfds, the `AF_UNIX` and the `AF_INET` sockets.
+    TableSlot = 10,
 }
 
 /// Width of every per-kind array in an account row.
-pub const KIND_COUNT: usize = 10;
+pub const KIND_COUNT: usize = 11;
 
 impl ResourceKind {
     /// Discriminant order — the iteration order of every dump and every audit.
@@ -55,6 +58,7 @@ impl ResourceKind {
         ResourceKind::KernelMeta,
         ResourceKind::ResidentPages,
         ResourceKind::CommitPages,
+        ResourceKind::TableSlot,
     ];
 
     /// Row index into an account's per-kind arrays.
@@ -78,6 +82,7 @@ impl ResourceKind {
             ResourceKind::KernelMeta => "kernelmeta",
             ResourceKind::ResidentPages => "residentpages",
             ResourceKind::CommitPages => "commitpages",
+            ResourceKind::TableSlot => "tableslot",
         }
     }
 
@@ -88,7 +93,8 @@ impl ResourceKind {
             | ResourceKind::ObjectRow
             | ResourceKind::Task
             | ResourceKind::Process
-            | ResourceKind::Custody => Unit::Count,
+            | ResourceKind::Custody
+            | ResourceKind::TableSlot => Unit::Count,
             // `PinnedBytes` charges in pages: a byte count overflows the arena's
             // `u32`, and a sub-page pin still holds a whole frame against reclaim.
             ResourceKind::Pages
@@ -129,7 +135,9 @@ impl ResourceKind {
     pub const fn errno(self) -> Errno {
         match self {
             ResourceKind::FdSlot => Errno::EMFILE,
-            ResourceKind::ObjectRow | ResourceKind::Custody => Errno::ENFILE,
+            ResourceKind::ObjectRow | ResourceKind::Custody | ResourceKind::TableSlot => {
+                Errno::ENFILE
+            }
             ResourceKind::Task | ResourceKind::Process => Errno::EAGAIN,
             ResourceKind::Pages
             | ResourceKind::ResidentPages
@@ -181,6 +189,16 @@ pub enum Refund {
     OnExitLatch,
 }
 
+/// The most a process holds of the machine's shared tables, all counted
+/// together: half of any one, so no process alone leaves the rest without.
+pub const MAX_PROCESS_TABLE_SLOTS: usize = 512;
+
+const _: () = {
+    assert!(2 * MAX_PROCESS_TABLE_SLOTS <= crate::event::MAX_PIPES);
+    assert!(2 * MAX_PROCESS_TABLE_SLOTS <= crate::event::MAX_UNIX_SOCKETS);
+    assert!(2 * MAX_PROCESS_TABLE_SLOTS <= crate::net::MAX_SOCKET_SLOTS);
+};
+
 /// Descriptors one process may ever hold: how far `RLIMIT_NOFILE` can be
 /// raised, and the longest `poll` and `select` take.
 pub const MAX_PROCESS_FDS: usize = 4096;
@@ -211,6 +229,7 @@ pub const fn default_process_limit(kind: ResourceKind) -> u32 {
         // object row before the descriptor number, so an equal bound would refuse
         // with `ENFILE` where POSIX requires `EMFILE`.
         ResourceKind::ObjectRow => MAX_PROCESS_FDS as u32 + 512,
+        ResourceKind::TableSlot => MAX_PROCESS_TABLE_SLOTS as u32,
         // Threads per process, against a global `MAX_TASKS` of 8192.
         ResourceKind::Task => 512,
         // A quarter of `MAX_PROCESSES`, as this share has always been.
@@ -336,6 +355,7 @@ axes! {
     KernelMetaAxis,
     ResidentPagesAxis,
     CommitPagesAxis,
+    TableSlot,
 }
 
 #[cfg(test)]
@@ -365,6 +385,7 @@ mod tests {
         assert_eq!(ResourceKind::FdSlot.errno(), Errno::EMFILE);
         assert_eq!(ResourceKind::ObjectRow.errno(), Errno::ENFILE);
         assert_eq!(ResourceKind::Custody.errno(), Errno::ENFILE);
+        assert_eq!(ResourceKind::TableSlot.errno(), Errno::ENFILE);
         assert_eq!(ResourceKind::Task.errno(), Errno::EAGAIN);
         assert_eq!(ResourceKind::Process.errno(), Errno::EAGAIN);
         assert_eq!(ResourceKind::Pages.errno(), Errno::ENOMEM);

@@ -10,6 +10,8 @@ use slopos_userland as _;
 use slopos_slibc::process::{RLIM_INFINITY, RLIMIT_ALL, RLimit, getrlimit, prlimit, setrlimit};
 
 use slopos_abi::quota::{RLIMIT_AS, RLIMIT_NOFILE};
+use slopos_userland::syscall::{CachedShmMapping, memory};
+use std::os::unix::net::{UnixListener, UnixStream};
 
 fn zeroed() -> RLimit {
     RLimit {
@@ -144,6 +146,108 @@ fn child_reports(limit: u64) -> bool {
 
 const REPORT: &str = "report";
 
+/// Past what one process may hold of any table.
+const GREEDY: usize = 2 * slopos_abi::quota::MAX_PROCESS_TABLE_SLOTS;
+
+/// A program that takes all it can of a table the machine shares, on each
+/// road there, leaves places for the next one.
+fn no_program_takes_a_whole_table() -> bool {
+    let mut original = zeroed();
+    if getrlimit(RLIMIT_NOFILE, &mut original) != 0 {
+        return false;
+    }
+    // Out of descriptors would stop it first and prove nothing.
+    let raised = RLimit {
+        rlim_cur: original.rlim_max,
+        rlim_max: original.rlim_max,
+    };
+    if setrlimit(RLIMIT_NOFILE, &raised) != 0 {
+        return false;
+    }
+    let mut ok = true;
+    for (road, take) in ROADS {
+        let mut held: Vec<Box<dyn std::any::Any>> = Vec::new();
+        while held.len() < GREEDY
+            && let Some(one) = take(held.len())
+        {
+            held.push(one);
+        }
+        let took = held.len();
+        let stopped = took < GREEDY;
+        let spare = stopped && child_finds_places();
+        // Its share is free again once it lets go.
+        drop(held);
+        let _ = std::fs::remove_dir_all(SOCKETS);
+        let again = take(0).is_some();
+        if !(stopped && spare && again) {
+            eprintln!("rlimit: {road}: took {took}, spare {spare}, again {again}");
+            ok = false;
+        }
+        let _ = std::fs::remove_dir_all(SOCKETS);
+    }
+    setrlimit(RLIMIT_NOFILE, &original);
+    ok
+}
+
+type Take = fn(usize) -> Option<Box<dyn std::any::Any>>;
+
+const ROADS: [(&str, Take); 5] = [
+    ("pipes", |_| Some(Box::new(std::io::pipe().ok()?))),
+    ("network sockets", |_| {
+        Some(Box::new(std::net::UdpSocket::bind("127.0.0.1:0").ok()?))
+    }),
+    ("socket pairs", |_| Some(Box::new(UnixStream::pair().ok()?))),
+    // Mapped with the descriptor closed, so only the mapping holds it.
+    ("mapped memfds", |_| {
+        let fd = memory::memfd_create(0);
+        if fd < 0 {
+            return None;
+        }
+        let sized = memory::ftruncate(fd, 4096) == 0;
+        let mapped = sized
+            .then(|| CachedShmMapping::map_readonly_fd_borrowed(fd, 4096))
+            .flatten();
+        memory::close(fd);
+        Some(Box::new(mapped?))
+    }),
+    // A full backlog takes no more, so a listener for every few clients.
+    ("connections nobody accepts", |n| {
+        let path = format!("{SOCKETS}/{}", n / PER_LISTENER);
+        let listener = match n % PER_LISTENER {
+            0 => {
+                let _ = std::fs::create_dir_all(SOCKETS);
+                Some(UnixListener::bind(&path).ok()?)
+            }
+            _ => None,
+        };
+        let client = UnixStream::connect(&path).ok()?;
+        Some(Box::new((listener, client)))
+    }),
+];
+
+const SOCKETS: &str = "/tmp/rlimit_test";
+const PER_LISTENER: usize = 16;
+const SPARE: &str = "spare";
+
+fn child_finds_places() -> bool {
+    std::process::Command::new("/bin/rlimit_test")
+        .arg(SPARE)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// What an ordinary program wants of each table, more than chance leaves over.
+const ORDINARY: usize = 64;
+
+fn takes_its_own_places() -> bool {
+    ROADS[..ROADS.len() - 1].iter().all(|(_, take)| {
+        (0..ORDINARY)
+            .map(take)
+            .collect::<Option<Vec<_>>>()
+            .is_some()
+    })
+}
+
 /// Raising is the privileged operation; granting it unconditionally would make
 /// every ceiling advisory.
 fn raising_the_hard_limit_is_refused() -> bool {
@@ -212,6 +316,9 @@ fn main() {
         println!("{}", lim.rlim_cur);
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some(SPARE) {
+        std::process::exit(i32::from(!takes_its_own_places()));
+    }
     slopos_slibc::test_harness::run(&[
         (
             "every_published_limit_is_finite",
@@ -232,6 +339,10 @@ fn main() {
         (
             "a_raised_limit_is_worth_its_number",
             a_raised_limit_is_worth_its_number,
+        ),
+        (
+            "no_program_takes_a_whole_table",
+            no_program_takes_a_whole_table,
         ),
         (
             "raising_the_hard_limit_is_refused",

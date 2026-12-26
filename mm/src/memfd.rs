@@ -10,7 +10,7 @@ use slopos_abi::addr::PhysAddr;
 use slopos_abi::file_ops::{FileKind, FileOps};
 use slopos_abi::fs::{S_IFREG, UserFsStat};
 use slopos_abi::io::{IoBufRead, IoBufWrite};
-use slopos_abi::quota::{CommitPagesAxis, ObjectRow, ResidentPagesAxis};
+use slopos_abi::quota::{CommitPagesAxis, ObjectRow, ResidentPagesAxis, TableSlot};
 use slopos_ostd::handle::{Handle, HandleTable};
 use slopos_ostd::klog_debug;
 use slopos_ostd::mm::frame::{claim_owned_anon_page, release_owned_anon_page};
@@ -22,6 +22,7 @@ use crate::page_alloc::{alloc_kernel_pages, free_page_frame};
 use crate::paging_defs::PAGE_SIZE_4KB;
 
 const MAX_MEMFDS: usize = 1024;
+const _: () = assert!(2 * slopos_abi::quota::MAX_PROCESS_TABLE_SLOTS <= MAX_MEMFDS);
 
 /// Slot-index bit width in the packed fd handle; the remaining bits hold the
 /// generation (see [`Handle::pack`]).
@@ -59,6 +60,10 @@ pub struct MemfdObject {
     /// The backing pages as frames held, charged as `commit` is, never to a
     /// process that only maps them.
     frames: ChargeSlot<ResidentPagesAxis>,
+    /// The creator's, here rather than in [`MemfdBacking`]: a mapping keeps
+    /// the slot after the last descriptor has gone.
+    #[expect(dead_code, reason = "held for ownership; dropping it is the refund")]
+    slot_charge: Charge<TableSlot>,
 }
 
 static MEMFD_REGISTRY: SpinLock<Option<HandleTable<MemfdObject>>> =
@@ -144,6 +149,7 @@ pub fn memfd_create(
     slopos_ostd::KArc<dyn slopos_ostd::process::quota::FileBacking>,
 )> {
     let reservation = try_charge::<ObjectRow>(account, 1).ok()?;
+    let slot_charge = Charge::commit(try_charge::<TableSlot>(account, 1).ok()?);
     let raw = with_registry(|t| {
         t.insert(MemfdObject {
             phys_addr: PhysAddr::NULL,
@@ -153,6 +159,7 @@ pub fn memfd_create(
             map_count: 0,
             commit: ChargeSlot::empty(),
             frames: ChargeSlot::empty(),
+            slot_charge,
         })
         .ok()
         .map(|h| h.pack(SLOT_BITS))

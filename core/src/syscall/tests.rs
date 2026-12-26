@@ -4916,6 +4916,7 @@ fn unix_create_connected_pair(table: FdTable) -> Option<(i32, i32)> {
         b"/",
         &slopos_fs::vfs::Subject::KERNEL,
         slopos_ostd::process::Identity::KERNEL,
+        slopos_ostd::process::AccountId::NONE,
     );
     let _ = slopos_fs::vfs::vfs_unlink(path);
     if connected != 0 {
@@ -5508,6 +5509,7 @@ pub fn test_compositor_handshake_listen_accept_send_poll() -> TestResult {
         b"/",
         &slopos_fs::vfs::Subject::KERNEL,
         slopos_ostd::process::Identity::KERNEL,
+        slopos_ostd::process::AccountId::NONE,
     );
     let _ = slopos_fs::vfs::vfs_unlink(path);
     assert_eq_test!(rc, 0, "connect");
@@ -6223,6 +6225,7 @@ fn unix_create_connected_pair_raw() -> Option<(
         b"/",
         &slopos_fs::vfs::Subject::KERNEL,
         slopos_ostd::process::Identity::KERNEL,
+        slopos_ostd::process::AccountId::NONE,
     );
     let _ = slopos_fs::vfs::vfs_unlink(path);
     if connected != 0 {

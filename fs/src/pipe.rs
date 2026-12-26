@@ -10,7 +10,7 @@
 //! never holds the table lock across a wait-queue operation.
 
 use slopos_abi::Errno;
-use slopos_abi::quota::ObjectRow;
+use slopos_abi::quota::{ObjectRow, TableSlot};
 use slopos_abi::syscall::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI};
 use slopos_ostd::KVec;
 use slopos_ostd::handle::{Handle, HandleTable};
@@ -104,10 +104,16 @@ pub(crate) struct Pipe {
     /// in one would refund while the object was still alive behind the other.
     #[expect(dead_code, reason = "held for ownership; dropping it is the refund")]
     object_charge: Charge<ObjectRow>,
+    #[expect(dead_code, reason = "held for ownership; dropping it is the refund")]
+    slot_charge: Charge<TableSlot>,
 }
 
 impl Pipe {
-    fn new(buffer: KVec<u8>, object_charge: Charge<ObjectRow>) -> Self {
+    fn new(
+        buffer: KVec<u8>,
+        object_charge: Charge<ObjectRow>,
+        slot_charge: Charge<TableSlot>,
+    ) -> Self {
         Self {
             read_pos: 0,
             write_pos: 0,
@@ -119,6 +125,7 @@ impl Pipe {
             fifo: None,
             buffer,
             object_charge,
+            slot_charge,
         }
     }
 
@@ -206,8 +213,9 @@ pub(crate) fn alloc_slot(account: AccountId) -> Option<PipeHandle> {
 fn new_pipe(account: AccountId) -> Option<Pipe> {
     let buffer = KVec::<u8>::zeroed(PIPE_BUFFER_SIZE).ok()?;
     // Charged before the table lock: a refusal must not unwind under it.
-    let reservation = try_charge::<ObjectRow>(account, 1).ok()?;
-    Some(Pipe::new(buffer, Charge::commit(reservation)))
+    let row = try_charge::<ObjectRow>(account, 1).ok()?;
+    let slot = try_charge::<TableSlot>(account, 1).ok()?;
+    Some(Pipe::new(buffer, Charge::commit(row), Charge::commit(slot)))
 }
 
 pub(crate) struct FifoJoined {

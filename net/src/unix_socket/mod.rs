@@ -15,7 +15,7 @@ mod slot;
 
 use slopos_abi::Errno;
 use slopos_abi::event::{KernelEvent, UnixSocketSlot};
-use slopos_abi::quota::CustodyAxis;
+use slopos_abi::quota::{CustodyAxis, TableSlot};
 use slopos_abi::syscall::{POLLHUP, POLLIN, POLLOUT};
 use slopos_ostd::handle::{Handle, HandleTable};
 use slopos_ostd::lock_class;
@@ -25,7 +25,7 @@ use slopos_ostd::{KVec, KVecDeque};
 use pair::{PairHandle, PairSide, PairTable};
 use slopos_fs::vfs::{SocketName, Subject, VfsError, vfs_make_socket_at, vfs_socket_at};
 use slopos_fs::{FileRef, LeafFileRef};
-use slopos_ostd::process::quota::Reservation;
+use slopos_ostd::process::quota::{Reservation, try_charge};
 use slopos_ostd::process::{AccountId, Identity};
 use slot::{MAX_BACKLOG, SlotState, UNIX_PATH_MAX, UnixSlot};
 
@@ -171,6 +171,11 @@ pub fn unix_accept(handle: SocketHandle) -> Result<SocketHandle, i32> {
                 SlotState::Listening { backlog, .. } => backlog.pop_front(),
                 _ => return Err(Errno::EINVAL.raw()),
             };
+            if let Some(connection) = accepted
+                && let Ok(slot) = state.slots.get_mut(connection.handle())
+            {
+                slot.unaccepted.take();
+            }
             (nb, accepted)
         };
 
@@ -202,17 +207,24 @@ pub fn unix_accept(handle: SocketHandle) -> Result<SocketHandle, i32> {
 /// reach and write, attesting `identity` to it.
 ///
 /// Allocates the pair and a fresh slot for the accepted side; the listener's
-/// backlog records that handle for `accept()` to dequeue.
+/// backlog records that handle for `accept()` to dequeue. `payer` holds its
+/// place in the table until then, so no client fills the table with
+/// connections nobody takes.
 pub fn unix_connect(
     handle: SocketHandle,
     path: &[u8],
     cwd: &[u8],
     who: &Subject,
     identity: Identity,
+    payer: AccountId,
 ) -> i32 {
     if path.is_empty() || path.len() > UNIX_PATH_MAX {
         return Errno::EINVAL.raw();
     }
+    // Before the lock, as every charge is.
+    let Ok(place) = try_charge::<TableSlot>(payer, 1) else {
+        return Errno::ENFILE.raw();
+    };
     // Both declared before the guard, so each drops after it.
     let named = match vfs_socket_at(path, cwd, who) {
         Ok(Some(named)) => named,
@@ -264,7 +276,9 @@ pub fn unix_connect(
         Err(_) => return Errno::ENOMEM.raw(),
     };
 
-    let Ok(h_b) = state.slots.insert(UnixSlot::created()) else {
+    let accepted_side = UnixSlot::created();
+    accepted_side.unaccepted.put(place);
+    let Ok(h_b) = state.slots.insert(accepted_side) else {
         state.pairs.discard(pair_handle);
         return Errno::ENFILE.raw();
     };
@@ -354,8 +368,7 @@ pub fn unix_socketpair(who: Identity) -> Result<(SocketHandle, SocketHandle), Er
             peer_closed: false,
             peer_identity: who,
         },
-        nonblocking: false,
-        binding: false,
+        ..UnixSlot::created()
     }) else {
         let _ = state.slots.remove(h_a);
         state.pairs.discard(pair);

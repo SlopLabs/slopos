@@ -64,6 +64,7 @@ define_syscall!(syscall_ring_enter
         &slopos_ring::Submitter {
             subject: ctx.subject(),
             identity: &|| ctx.identity(),
+            account: process_id.account(),
             create_mode: crate::syscall::fs::at_handlers::creation_mode(0o666),
         },
     );

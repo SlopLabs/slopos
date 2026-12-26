@@ -175,6 +175,7 @@ it leaves out serve programs, and go first.
 | evdev *(LI 5)* and DRM *(LI 6)* | L | SDL, foreign compositors |
 | Wayland served by the compositor beside its own protocol | XL | GTK, Qt, browsers |
 | Font shaping, fallback, emoji, input methods | XL | Most of the world's languages |
+| The machine's tables grow with its memory | M | Before the browser, which alone can want hundreds: pipes, sockets and memfds stop at 1024 and open files at 16384, on 2 GiB as on 64. The memory they take should be the bound, with a share for each person |
 | A browser: Ladybird or Servo first | XL | Ladybird asks for POSIX, Unix sockets and Qt or a front end of our own |
 | The GPU: memory, submission, Mesa | XL | From Alder Lake-P Intel's stack needs its GuC firmware |
 | Notifications, drag and drop, rich clipboard, file picker, workspaces, fullscreen | L | One protocol version, after the range in 3 |

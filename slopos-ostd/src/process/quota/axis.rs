@@ -9,7 +9,7 @@
 
 use slopos_abi::quota::{
     CommitPagesAxis, CustodyAxis, FdSlot, KernelMetaAxis, ObjectRow, PagesAxis, PinnedBytesAxis,
-    ProcCount, Refund, ResidentPagesAxis, ResourceKind, TaskCount, Unit,
+    ProcCount, Refund, ResidentPagesAxis, ResourceKind, TableSlot, TaskCount, Unit,
 };
 
 mod sealed {
@@ -54,6 +54,7 @@ impl_axis! {
     TaskCount         => Task,          cost = 1;
     ProcCount         => Process,       cost = 1;
     CustodyAxis       => Custody,       cost = 1;
+    TableSlot         => TableSlot,     cost = 1;
     // The amount is the page / byte count, so one unit costs one.
     PagesAxis         => Pages,         cost = 1;
     ResidentPagesAxis => ResidentPages, cost = 1;
@@ -86,5 +87,6 @@ mod tests {
         check::<KernelMetaAxis>(ResourceKind::KernelMeta);
         check::<ResidentPagesAxis>(ResourceKind::ResidentPages);
         check::<CommitPagesAxis>(ResourceKind::CommitPages);
+        check::<TableSlot>(ResourceKind::TableSlot);
     }
 }

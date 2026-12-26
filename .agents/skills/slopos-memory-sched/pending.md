@@ -21,6 +21,11 @@
 - Address space is 32 GiB a process. The machine holds 16384 open files, 1024
   memfds, 1024 `AF_UNIX` sockets, 1024 TCP connections (64 a shard) and 64
   TCP listeners.
+- **No process holds more than half of a table the machine shares.** A pipe,
+  a memfd and each `AF_UNIX` or `AF_INET` socket is a `TableSlot`, 512 of them
+  together a process (`ENFILE`). The charge sits where the place is held: in
+  the memfd's own object, since a mapping outlives its descriptors, and with
+  the client for a connection not accepted yet. A new fixed table charges it.
 - Pages to bring up for these: `architecture/memory`, `abi/syscalls` and
   `architecture/userland-windowing` (64 memfds),
   `architecture/resource-accounting` (the `RLIMIT_` table),

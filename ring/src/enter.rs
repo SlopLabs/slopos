@@ -14,7 +14,7 @@ use slopos_abi::ring::{
 use slopos_abi::syscall::{POLLERR, POLLHUP, POLLNVAL};
 use slopos_fs::fileio::FdTable;
 use slopos_fs::vfs::Subject;
-use slopos_ostd::process::Identity;
+use slopos_ostd::process::{AccountId, Identity};
 
 use slopos_fs::fileio::{
     FileRef, file_poll_fused_ref, file_poll_unfused_by_token, fileio_clone_file_ref,
@@ -212,6 +212,8 @@ pub struct Submitter<'a> {
     /// What an `AF_UNIX` `OP_CONNECT` attests to its peer, asked at each try,
     /// since a connect retried while the call waits connects as of then.
     pub identity: &'a dyn Fn() -> Identity,
+    /// Who pays for the end of an `AF_UNIX` `OP_CONNECT` not accepted yet.
+    pub account: AccountId,
     /// The mode a file `OP_OPENAT` creates takes, the umask applied.
     pub create_mode: u16,
 }
@@ -220,6 +222,7 @@ impl Submitter<'static> {
     pub const KERNEL: Self = Self {
         subject: Subject::KERNEL,
         identity: &|| Identity::KERNEL,
+        account: AccountId::NONE,
         create_mode: 0o644,
     };
 }

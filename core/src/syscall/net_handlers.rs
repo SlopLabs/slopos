@@ -432,8 +432,11 @@ define_syscall!(syscall_connect
             }
             let path = &sock_addr.path[..actual_len];
             let who = ctx.subject();
+            let payer = process_id.account();
             ctx.with_cwd(|cwd| {
-                rc_i32_to_unit(unix_socket::unix_connect(sh, path, cwd, &who, ctx.identity()))
+                rc_i32_to_unit(unix_socket::unix_connect(
+                    sh, path, cwd, &who, ctx.identity(), payer,
+                ))
             })
         }
         SocketFd::Inet(sock_idx) => {
