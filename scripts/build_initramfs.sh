@@ -12,7 +12,9 @@
 # Environment:
 #   CARGO             - cargo command, split on blanks (default: cargo)
 #   CARGO_TARGET_DIR  - where the tool is built (default: <build_dir>/target)
-#   COREUTILS_LINKS, EXTRA_SHARED_OBJECTS, SLOPOS_BUILD_TAG, RECIPE_PROGRAM_DIR,
+#   SLOPOS_BUILD_TAG  - what the base says it was built from (default:
+#                       scripts/build_tag.sh; empty for nothing)
+#   COREUTILS_LINKS, EXTRA_SHARED_OBJECTS, RECIPE_PROGRAM_DIR,
 #   RECIPE_PROGRAMS, RECIPE_LICENSE_DIR, RECIPE_LICENSES, REMOTE_PAIRING_DIR
 #                     - read by tools/initramfs; see its documentation
 set -eu
@@ -26,6 +28,8 @@ BUILD_DIR="$2"
 shift 2
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CARGO="${CARGO:-cargo}"
+SLOPOS_BUILD_TAG="${SLOPOS_BUILD_TAG-$("$REPO_ROOT/scripts/build_tag.sh")}"
+export SLOPOS_BUILD_TAG
 TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_DIR/target}"
 case "$TARGET_DIR" in
 /*) ;;

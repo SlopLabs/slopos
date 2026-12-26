@@ -112,9 +112,12 @@ const KERNEL_VERSION: &str = concat!("SlopOS ", env!("CARGO_PKG_VERSION"), " deb
 #[cfg(not(debug_assertions))]
 const KERNEL_VERSION: &str = concat!("SlopOS ", env!("CARGO_PKG_VERSION"), " release");
 
-/// Set by whoever builds the kernel to tell one build of a tree from another;
-/// part of `uname -v` and the boot log.
-pub const BUILD_TAG: Option<&str> = option_env!("SLOPOS_BUILD_TAG");
+/// The commit the kernel was built from, or what its builder named it; part of
+/// `uname -v`, the boot log and every crash record.
+pub const BUILD_TAG: Option<&str> = match option_env!("SLOPOS_BUILD_TAG") {
+    Some(tag) if !tag.is_empty() => Some(tag),
+    _ => None,
+};
 
 fn set_uts_field(field: &mut [u8; 65], value: &str) {
     let bytes = value.as_bytes();

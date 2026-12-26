@@ -1341,12 +1341,12 @@ remote-serve *ARGS: (_host "remote-serve") (_need "remote-serve") (_kernel "rele
 remote-install *ARGS: (_host "remote-install") (_need "remote-install")
     #!/usr/bin/env bash
     set -euo pipefail
-    tag="remote-$(date -u +%Y%m%dT%H%M%SZ)"
+    tag="remote-$(date -u +%Y%m%dT%H%M%SZ)-$(scripts/build_tag.sh)"
     SLOPOS_BUILD_TAG="$tag" just _initramfs-remote
     # What the kernel is, built with no tag in the shared target directory;
     # the tagged one, built only when that differs from the running kernel,
     # gets a directory of its own so the tag never rebuilds the shared one.
-    env -u SLOPOS_BUILD_TAG just _kernel release
+    SLOPOS_BUILD_TAG= just _kernel release
     identity="$(sha256sum {{build_dir}}/kernel-release.elf | cut -d' ' -f1)"
     kernel=()
     case "$(scripts/remote.py kernel-changed --identity "$identity" | tail -n 1)" in

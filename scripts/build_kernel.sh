@@ -14,6 +14,9 @@
 #   KERNEL_RUSTFLAGS  - extra RUSTFLAGS (default: -C force-frame-pointers=yes)
 #   KERNEL_RELEASE    - 1 for an optimized kernel
 #   KERNEL_SAFESTACK  - 0 to build without the SafeStack sanitizer
+#   SLOPOS_BUILD_TAG  - what the kernel says it was built from (default:
+#                       scripts/build_tag.sh; empty for a kernel that names
+#                       nothing)
 #   KERNEL_CARGO_TIMINGS - 1 to leave cargo's per-unit timing report under
 #                       <cargo_target_dir>/cargo-timings
 set -eu
@@ -33,6 +36,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 CARGO="${CARGO:-cargo}"
+SLOPOS_BUILD_TAG="${SLOPOS_BUILD_TAG-$(scripts/build_tag.sh)}"
+export SLOPOS_BUILD_TAG
 RUST_TARGET="${RUST_TARGET:-targets/x86_64-slos.json}"
 KERNEL_RUSTFLAGS="${KERNEL_RUSTFLAGS:--C force-frame-pointers=yes}"
 
