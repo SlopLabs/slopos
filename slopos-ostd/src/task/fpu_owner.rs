@@ -93,53 +93,34 @@ fn cpu_tag(cpu: usize) -> i32 {
     cpu as i32
 }
 
-/// The precondition of a **save**: this CPU's register file must be unowned, or
-/// already owned by `task` itself. Violating it means the `XSAVE` captures a
-/// different task's live vector state into `task`'s buffer.
+/// The precondition of a **save**: this CPU's register file holds `task`'s
+/// state. Otherwise the `XSAVE` captures another task's registers, or nobody's,
+/// into `task`'s buffer. A task is switched in through a restore, so one that
+/// runs always owns the file, on its first switch-out too.
 ///
 /// Deliberately **not** applied before a restore: a restore is not always
 /// preceded by a save on the same CPU — `prepare_switch_to` skips the save
 /// when `prev` is null — so an incoming task legitimately finds the slot still
 /// naming whoever ran there last.
 ///
-/// Skipped while `task.fpu_last_cpu()` is [`FPU_CPU_NONE`]: a task that has
-/// never been FPU-restored on any CPU cannot yet own a register file.
-///
 /// A debug assertion rather than a hard check: the switch path runs with
 /// interrupts off, where a panic is its own hazard.
 #[inline]
-pub fn fpu_owner_assert_may_take<K, U>(task: &TaskInner<K, U>, cpu: usize) {
-    if !cfg!(debug_assertions) {
-        return;
-    }
-    // TODO(tech-debt): a context switched out before its first FPU restore
-    // saves whatever the previously-restored task left in the registers — it
-    // needs an FPU restore or reset before that first switch-out.
-    if task.fpu_last_cpu() == FPU_CPU_NONE {
-        return;
-    }
-    if !fpu_owner_may_take(task, cpu) {
+pub(crate) fn fpu_owner_assert_live<K, U>(task: &TaskInner<K, U>, cpu: usize) {
+    if cfg!(debug_assertions) && !fpu_state_valid(task, cpu) {
         fpu_owner_violation();
     }
 }
 
-/// The panic half of [`fpu_owner_assert_may_take`], kept out of line so the
+/// The panic half of [`fpu_owner_assert_live`], kept out of line so the
 /// panic formatter never lands in the inlined context-switch frame.
 #[cold]
 #[inline(never)]
 fn fpu_owner_violation() -> ! {
     panic!(
-        "XSAVE into this task's buffer while the register file belongs to \
-         another task: the save would capture the wrong task's vector state"
+        "XSAVE into this task's buffer while the register file does not hold \
+         its state: the save would capture the wrong vector state"
     )
-}
-
-/// The predicate behind [`fpu_owner_assert_may_take`], exposed so the state
-/// machine is testable without relying on a panic.
-#[inline]
-pub(crate) fn fpu_owner_may_take<K, U>(task: &TaskInner<K, U>, cpu: usize) -> bool {
-    let owner = fpu_owner_on(cpu);
-    owner.is_null() || owner == owner_key(task)
 }
 
 /// The register file on `cpu` now holds `task`'s FPU state. Follows an
@@ -221,8 +202,7 @@ mod tests {
     const CPU_TAKE: usize = 2;
     const CPU_YIELD: usize = 3;
     const CPU_SWITCH: usize = 4;
-    const CPU_RESTORE_REFUSED: usize = 5;
-    const CPU_SAVE_REFUSED: usize = 6;
+    const CPU_UNOWNED: usize = 5;
     const CPU_ASSERT_FIRES: usize = 7;
     const CPU_ASSERT_QUIET: usize = 8;
     const CPU_MIGRATE_FROM: usize = 9;
@@ -230,14 +210,13 @@ mod tests {
     const CPU_HALF: usize = 11;
     const CPU_FORGET: usize = 12;
     const CPU_FORGET_OTHER: usize = 13;
-    const CPU_EXEMPT: usize = 14;
+    const CPU_NEWCOMER: usize = 14;
 
     #[test]
     fn a_fresh_task_owns_no_cpu() {
         let task = fresh();
         assert_eq!(task.fpu_last_cpu(), FPU_CPU_NONE);
         assert!(!fpu_state_valid(&task, CPU_FRESH));
-        assert!(fpu_owner_may_take(&task, CPU_FRESH));
     }
 
     #[test]
@@ -276,78 +255,59 @@ mod tests {
         let prev = fresh();
         let next = fresh();
 
-        assert!(fpu_owner_may_take(&prev, CPU_SWITCH));
         fpu_owner_take(&prev, CPU_SWITCH);
 
-        assert!(fpu_owner_may_take(&prev, CPU_SWITCH));
+        fpu_owner_assert_live(&prev, CPU_SWITCH);
         fpu_owner_yield_after_save(&prev, CPU_SWITCH);
 
-        assert!(fpu_owner_may_take(&next, CPU_SWITCH));
         fpu_owner_take(&next, CPU_SWITCH);
+        fpu_owner_assert_live(&next, CPU_SWITCH);
 
         assert!(fpu_state_valid(&next, CPU_SWITCH));
         assert!(!fpu_state_valid(&prev, CPU_SWITCH));
     }
 
     #[test]
-    fn restoring_over_an_unsaved_task_is_refused() {
-        let prev = fresh();
-        let next = fresh();
-        fpu_owner_take(&prev, CPU_RESTORE_REFUSED);
-
-        assert!(
-            !fpu_owner_may_take(&next, CPU_RESTORE_REFUSED),
-            "next must not take a register file still holding prev's unsaved state"
-        );
-    }
-
-    #[test]
-    fn saving_another_tasks_live_registers_is_refused() {
-        let prev = fresh();
-        let next = fresh();
-        fpu_owner_take(&prev, CPU_SAVE_REFUSED);
-
-        assert!(!fpu_owner_may_take(&next, CPU_SAVE_REFUSED));
-    }
-
-    /// `next` is given an ownership claim first, because a task that has never
-    /// been restored anywhere is deliberately exempt.
-    #[test]
-    #[should_panic(expected = "belongs to another task")]
+    #[should_panic(expected = "does not hold its state")]
     #[cfg(debug_assertions)]
-    fn the_precondition_assertion_actually_fires() {
+    fn saving_another_tasks_live_registers_is_refused() {
         let prev = fresh();
         let next = fresh();
         next.set_fpu_last_cpu(CPU_ASSERT_FIRES as i32);
         fpu_owner_take(&prev, CPU_ASSERT_FIRES);
 
-        fpu_owner_assert_may_take(&next, CPU_ASSERT_FIRES);
+        fpu_owner_assert_live(&next, CPU_ASSERT_FIRES);
     }
 
     #[test]
-    fn a_never_restored_task_is_exempt_from_the_precondition() {
+    #[should_panic(expected = "does not hold its state")]
+    #[cfg(debug_assertions)]
+    fn a_save_before_the_first_restore_is_refused() {
         let prev = fresh();
         let newcomer = fresh();
-        fpu_owner_take(&prev, CPU_EXEMPT);
+        fpu_owner_take(&prev, CPU_NEWCOMER);
 
-        assert_eq!(newcomer.fpu_last_cpu(), FPU_CPU_NONE);
-        assert!(
-            !fpu_owner_may_take(&newcomer, CPU_EXEMPT),
-            "the raw predicate still reports the mismatch"
-        );
-        // ...but the assertion declines to panic on it.
-        fpu_owner_assert_may_take(&newcomer, CPU_EXEMPT);
+        fpu_owner_assert_live(&newcomer, CPU_NEWCOMER);
     }
 
     #[test]
-    fn the_precondition_assertion_passes_a_legal_sequence() {
+    #[should_panic(expected = "does not hold its state")]
+    #[cfg(debug_assertions)]
+    fn a_second_save_without_a_restore_is_refused() {
         let task = fresh();
-        fpu_owner_assert_may_take(&task, CPU_ASSERT_QUIET);
+        fpu_owner_take(&task, CPU_UNOWNED);
+        fpu_owner_yield_after_save(&task, CPU_UNOWNED);
+
+        fpu_owner_assert_live(&task, CPU_UNOWNED);
+    }
+
+    #[test]
+    fn a_save_that_keeps_the_registers_may_repeat() {
+        let task = fresh();
         fpu_owner_take(&task, CPU_ASSERT_QUIET);
-        // Re-taking one's own register file is legal: a redundant restore.
-        fpu_owner_assert_may_take(&task, CPU_ASSERT_QUIET);
-        fpu_owner_yield_after_save(&task, CPU_ASSERT_QUIET);
-        fpu_owner_assert_may_take(&task, CPU_ASSERT_QUIET);
+        fpu_owner_assert_live(&task, CPU_ASSERT_QUIET);
+        fpu_owner_take(&task, CPU_ASSERT_QUIET);
+        fpu_owner_assert_live(&task, CPU_ASSERT_QUIET);
     }
 
     #[test]

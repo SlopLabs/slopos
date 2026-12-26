@@ -31,7 +31,7 @@ use crate::task::cell::{TaskExclusive, TaskOwnCell};
 use crate::task::exit_info::ExitInfo;
 use crate::task::fpu::{FPU_STATE_SIZE, FpuState, LEGACY_FCW_OFFSET, LEGACY_MXCSR_OFFSET};
 use crate::task::fpu_owner::{
-    FPU_CPU_NONE, fpu_owner_assert_may_take, fpu_owner_take, fpu_owner_yield_after_save,
+    FPU_CPU_NONE, fpu_owner_assert_live, fpu_owner_take, fpu_owner_yield_after_save,
 };
 use crate::task::fs_context::FsContext;
 use crate::task::job_control::ProcessGroup;
@@ -736,7 +736,7 @@ impl<K, U> TaskInner<K, U> {
             "witness names a different task"
         );
         let cpu = crate::task::fpu_owner::fpu_current_cpu();
-        fpu_owner_assert_may_take(self, cpu);
+        fpu_owner_assert_live(self, cpu);
         // SAFETY: the witness proves exclusive access to this task's register
         // state, and `get_ptr` yields a `SharedReadWrite` derivation of the cell
         // — never a `&mut` — so a nested witness on the same task cannot
@@ -798,7 +798,7 @@ impl<K, U> TaskInner<K, U> {
     /// `XSAVE`, stamp both halves of the owner tag against that index — is not
     /// migration-atomic: a reschedule in the middle stamps the CPU the task
     /// left, and the next save on that CPU trips
-    /// [`fpu_owner_assert_may_take`]. The switch-out saves need no guard,
+    /// [`fpu_owner_assert_live`]. The switch-out saves need no guard,
     /// because the scheduler already holds interrupts off across the switch.
     #[inline]
     pub fn fpu_save_in_place(&self, witness: &impl TaskExclusive<K, U>, xcr0_mask: u64) {
@@ -808,7 +808,7 @@ impl<K, U> TaskInner<K, U> {
         );
         crate::cpu::x86_64::interrupts::IrqDisabled::with(|_irq| {
             let cpu = crate::task::fpu_owner::fpu_current_cpu();
-            fpu_owner_assert_may_take(self, cpu);
+            fpu_owner_assert_live(self, cpu);
             // SAFETY: as `fpu_save_current`.
             unsafe { crate::task::fpu::fpu_xsave(self.fpu_state.get_ptr(witness), xcr0_mask) };
             fpu_owner_take(self, cpu);
@@ -824,7 +824,7 @@ impl<K, U> TaskInner<K, U> {
         // Migration-atomic for the reason spelled out on `fpu_save_in_place`.
         crate::cpu::x86_64::interrupts::IrqDisabled::with(|_irq| {
             let cpu = crate::task::fpu_owner::fpu_current_cpu();
-            fpu_owner_assert_may_take(self, cpu);
+            fpu_owner_assert_live(self, cpu);
             // SAFETY: `&mut self` is exclusive access to the whole task.
             unsafe { crate::task::fpu::fpu_xsave(self.fpu_state.get_mut(), xcr0_mask) };
             fpu_owner_take(self, cpu);

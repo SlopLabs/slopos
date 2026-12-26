@@ -43,8 +43,6 @@ Daily use loses a day's work to any of these.
 
 | Work | Size | Why |
 |------|------|-----|
-| The first-switch FPU save | S | A task switched out before its first restore saves another task's registers (`slopos-ostd/src/task/fpu_owner.rs`) |
-| "Bulk slice copy corrupts" settled | S | `image/src/lib.rs` works around it with a byte loop. Fixed since, or a bug every program can meet |
 | Limits that fit the machine | M | Fixed and never raisable: 4 GiB of address space and 256 descriptors a process; 1024 open files, 128 `AF_UNIX` sockets, 64 memfds and 64 TCP connections (4 a shard) a machine |
 | Clean mapped file pages are reclaimed | L | *(KI)* A large link dies and takes the filesystem read-only with it |
 | A refused page or one bad read is `EIO`, not a read-only root | M | `DeviceError` counts as corruption, on reads too (`fs/src/ext4/mod.rs`) |

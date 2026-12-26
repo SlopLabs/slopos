@@ -62,8 +62,8 @@ pub use fpu::{
     XSTATE_RESERVED_OFFSET, XsaveImageError, fpu_xrstor, fpu_xsave, validate_xsave_image,
 };
 pub use fpu_owner::{
-    FPU_CPU_NONE, fpu_current_cpu, fpu_owner_assert_may_take, fpu_owner_forget, fpu_owner_take,
-    fpu_owner_yield_after_save, fpu_state_valid,
+    FPU_CPU_NONE, fpu_current_cpu, fpu_owner_forget, fpu_owner_take, fpu_owner_yield_after_save,
+    fpu_state_valid,
 };
 pub use handles::{DLinkProvider, LinkProvider};
 pub(crate) use spawner::spawn_at_priority;

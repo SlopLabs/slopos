@@ -252,11 +252,8 @@ slopos_testing::stest!(name = test_task_process_id_consistency, suite = context)
 // task's own `fpu_state` cell — rather than the XSAVE/XRSTOR instructions,
 // which `xsave_tests.rs` covers.
 //
-// Each begins by restoring a scratch task, which is not redundant:
-// `fpu_owner_assert_may_take` exempts a task whose `fpu_last_cpu` is still
-// `FPU_CPU_NONE`, which is exactly the state of a fresh `KBox<Task>`, so a test
-// that saved straight into one would exercise the exempt path. The restore is
-// what gives the task an ownership claim so the saves below run checked.
+// Each begins by restoring a scratch task: a save requires the register file to
+// hold the task's state, and the restore is what gives a fresh one that claim.
 //
 // Interrupts stay off because the sequences leave a pattern in the live register
 // file across several calls, and a context switch in that window would save and
@@ -407,6 +404,7 @@ pub fn test_fpu_switch_saves_prev_and_restores_next() -> TestResult {
                     published = crate::scheduler::dispatch_task_for_test(cpu_id, next_id);
 
                     if let Some(current) = crate::task_struct::Current::get() {
+                        slopos_ostd::task::fpu_owner_take(current.task(), fpu_current_cpu());
                         cpu::xmm_load_4(&pat_next);
                         current.task().fpu_save_in_place(&current, xcr0);
                     }
@@ -414,10 +412,7 @@ pub fn test_fpu_switch_saves_prev_and_restores_next() -> TestResult {
                     // The owner tag is taken directly rather than as a
                     // side-effect of a restore: an `XRSTOR` here would load a
                     // slot the next line immediately overwrites, so only the tag
-                    // would survive it anyway. Without the tag `prev` stays
-                    // `FPU_CPU_NONE` and the `fpu_save_current` below takes
-                    // `fpu_owner_assert_may_take`'s never-restored exemption,
-                    // skipping the assertion this test exists for.
+                    // would survive it anyway.
                     slopos_ostd::task::fpu_owner_take(prev_ref, fpu_current_cpu());
                     cpu::xmm_load_4(&pat_prev);
                 },

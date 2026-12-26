@@ -227,6 +227,16 @@ pub fn dispatch_task_for_test(cpu_id: usize, task_id: u32) -> bool {
         return false;
     };
     dispatch(cpu_id, &task);
+    // The switch this stands in for loads a user task's registers.
+    if task.flags & TASK_FLAG_USER_MODE != 0 {
+        slopos_ostd::cpu::x86_64::IrqDisabled::with(|_irq| {
+            if let Some(current) = crate::task_struct::Current::get()
+                && core::ptr::eq(current.task(), &*task)
+            {
+                let _ = current.task().fpu_restore_to_cpu(&current, active_xcr0());
+            }
+        });
+    }
     true
 }
 
