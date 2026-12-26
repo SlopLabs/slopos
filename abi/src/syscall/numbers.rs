@@ -60,7 +60,7 @@ pub const SYSCALL_FSTAT: u64 = 5;
 pub const SYSCALL_LSTAT: u64 = 6;
 
 /// `poll(fds: *mut UserPollFd, nfds, timeout_ms)`. `nfds` is capped at
-/// `SELECT_MAX_FDS`.
+/// `quota::MAX_PROCESS_FDS`.
 pub const SYSCALL_POLL: u64 = 7;
 
 /// `lseek(fd, offset: i64, whence) -> new offset`.

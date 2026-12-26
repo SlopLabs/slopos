@@ -33,7 +33,7 @@ impl Default for FdSet {
 }
 
 /// `nfds` is `nfds_t`, an `unsigned long`. The kernel's `poll` takes a 32-bit
-/// count and caps it at its own `SELECT_MAX_FDS`, so a count that cannot be
+/// count and caps it at `MAX_PROCESS_FDS`, so a count that cannot be
 /// narrowed without loss is `EINVAL` here rather than a silently truncated
 /// array walk.
 ///

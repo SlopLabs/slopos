@@ -21,11 +21,13 @@ use crate::vfs::{FileSystem, InodeId};
 /// Must stay well above the per-process descriptor limit: at parity, one
 /// process opening its full allowance exhausts the table for every other
 /// process on the machine.
-const MAX_OPEN_VNODES: usize = 1024;
+pub(crate) const MAX_OPEN_VNODES: usize = 16384;
+
+const _: () = assert!(MAX_OPEN_VNODES >= 4 * slopos_abi::quota::MAX_PROCESS_FDS);
 
 /// Slot-index bit width in the packed fd handle; the remaining bits hold the
 /// generation (see [`Handle::pack`]).
-const SLOT_BITS: u32 = 10;
+const SLOT_BITS: u32 = 14;
 
 const _: () = assert!(
     MAX_OPEN_VNODES <= 1 << SLOT_BITS,

@@ -9,6 +9,22 @@
   (`s_r_blocks_count`) is what a full disk leaves the system. A per-process
   ceiling was forgotten when the process ended, so it bounded no one; a quota
   would be a person's, kept on the disk.
+- **A ceiling has a soft and a hard half, and a started program has its
+  spawner's.** `setrlimit` moves the soft one up to the hard one, which only
+  comes down. They differ for descriptors alone: 1024, raisable to
+  `MAX_PROCESS_FDS` (4096), which is also the most `poll` and `select` take.
+  A person's processes hang from the person's account, so `spawn` copies the
+  ceilings (`quota::inherit_limits`); a fork's row gets them as it is made.
+- A descriptor table starts at 64 numbers and doubles, off its lock
+  (`lock_table_with_room`, `lock_table_holding`); a number leaves it only
+  through `FileTableSlotInner::take`.
+- Address space is 32 GiB a process. The machine holds 16384 open files, 1024
+  memfds, 1024 `AF_UNIX` sockets, 1024 TCP connections (64 a shard) and 64
+  TCP listeners.
+- Pages to bring up for these: `architecture/memory`, `abi/syscalls` and
+  `architecture/userland-windowing` (64 memfds),
+  `architecture/resource-accounting` (the `RLIMIT_` table),
+  `architecture/networking`.
 - Pages to bring up: `architecture/privilege-separation` ("Not every fault is
   handled that way yet"), `status/known-limitations` ("A program's divide
   error stops the machine") and `architecture/resource-accounting` (the

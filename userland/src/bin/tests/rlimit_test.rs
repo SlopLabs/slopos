@@ -78,6 +78,72 @@ fn lowering_a_limit_takes_effect() -> bool {
     ok
 }
 
+/// Past the start of the descriptor table and of an `fd_set`, below the most
+/// a process may ask for.
+const MANY: usize = 1500;
+
+/// A program that asks for more descriptors gets them: `dup` hands them out,
+/// `poll` watches them all, and a child starts with the limit it was given.
+fn a_raised_limit_is_worth_its_number() -> bool {
+    let mut original = zeroed();
+    if getrlimit(RLIMIT_NOFILE, &mut original) != 0 || original.rlim_max < MANY as u64 + 16 {
+        return false;
+    }
+    let raised = RLimit {
+        rlim_cur: original.rlim_max,
+        rlim_max: original.rlim_max,
+    };
+    let ok = setrlimit(RLIMIT_NOFILE, &raised) == 0
+        && many_descriptors_are_polled()
+        && child_reports(original.rlim_max);
+    setrlimit(RLIMIT_NOFILE, &original);
+    ok
+}
+
+fn many_descriptors_are_polled() -> bool {
+    use slopos_abi::syscall::{POLLIN, UserPollFd};
+    use slopos_userland::syscall::fs::poll;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let Ok((read, mut write)) = std::io::pipe() else {
+        return false;
+    };
+    let mut held = Vec::new();
+    for _ in 0..MANY {
+        match read.try_clone() {
+            Ok(fd) => held.push(fd),
+            Err(e) => {
+                eprintln!("rlimit: dup {} of {MANY}: {e:?}", held.len());
+                return false;
+            }
+        }
+    }
+    let mut watched: Vec<UserPollFd> = held
+        .iter()
+        .map(|fd| UserPollFd {
+            fd: fd.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        })
+        .collect();
+    if !matches!(poll(&mut watched, 0), Ok(0)) {
+        return false;
+    }
+    write.write_all(b"x").is_ok()
+        && matches!(poll(&mut watched, 1000), Ok(MANY))
+        && watched.iter().all(|fd| fd.revents & POLLIN != 0)
+}
+
+fn child_reports(limit: u64) -> bool {
+    std::process::Command::new("/bin/rlimit_test")
+        .arg(REPORT)
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == limit.to_string())
+}
+
+const REPORT: &str = "report";
+
 /// Raising is the privileged operation; granting it unconditionally would make
 /// every ceiling advisory.
 fn raising_the_hard_limit_is_refused() -> bool {
@@ -140,6 +206,12 @@ fn foreign_pids_are_refused() -> bool {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some(REPORT) {
+        let mut lim = zeroed();
+        getrlimit(RLIMIT_NOFILE, &mut lim);
+        println!("{}", lim.rlim_cur);
+        return;
+    }
     slopos_slibc::test_harness::run(&[
         (
             "every_published_limit_is_finite",
@@ -156,6 +228,10 @@ fn main() {
         (
             "lowering_a_limit_takes_effect",
             lowering_a_limit_takes_effect,
+        ),
+        (
+            "a_raised_limit_is_worth_its_number",
+            a_raised_limit_is_worth_its_number,
         ),
         (
             "raising_the_hard_limit_is_refused",

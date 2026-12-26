@@ -61,6 +61,8 @@ struct AccountRow {
     /// what [`held_by`] reports.
     own: [AtomicU32; KIND_COUNT],
     limit: [AtomicU32; KIND_COUNT],
+    /// How far the process may raise `limit` again. Consulted by no charge.
+    hard: [AtomicU32; KIND_COUNT],
     denials: [AtomicU32; KIND_COUNT],
     /// The account this one debits through: its arena slot and the low half
     /// of its generation, packed so a reader sees both or neither. A reissued
@@ -84,6 +86,7 @@ impl AccountRow {
             usage: [const { AtomicU64::new(0) }; KIND_COUNT],
             own: [const { AtomicU32::new(0) }; KIND_COUNT],
             limit: [const { AtomicU32::new(NO_LIMIT) }; KIND_COUNT],
+            hard: [const { AtomicU32::new(NO_LIMIT) }; KIND_COUNT],
             denials: [const { AtomicU32::new(0) }; KIND_COUNT],
             parent: AtomicU64::new(pack_parent(NO_PARENT, 0)),
             children: AtomicU32::new(0),
@@ -100,6 +103,7 @@ impl AccountRow {
             self.usage[kind].store(0, Ordering::Relaxed);
             self.own[kind].store(0, Ordering::Relaxed);
             self.limit[kind].store(NO_LIMIT, Ordering::Relaxed);
+            self.hard[kind].store(NO_LIMIT, Ordering::Relaxed);
             self.denials[kind].store(0, Ordering::Relaxed);
         }
         self.children.store(0, Ordering::Relaxed);
@@ -216,6 +220,26 @@ fn process_default_limit(kind: ResourceKind) -> u32 {
         DERIVED_PROCESS_LIMITS.limit[idx].load(Ordering::Acquire)
     } else {
         slopos_abi::quota::default_process_limit(kind)
+    }
+}
+
+/// The soft and hard ceilings a new process starts with: its spawner's, so a
+/// lowered one is not shed by a fork, or the defaults under the root or a
+/// person's row, which are no process's.
+fn starting_limits(parent: AccountId, kind: ResourceKind) -> (u32, u32) {
+    let idx = kind.index();
+    let spawner = (parent.slot() != ROOT_ACCOUNT_SLOT && !is_person_slot(parent.slot()))
+        .then(|| row_for(parent))
+        .flatten();
+    match spawner {
+        Some(row) => (
+            row.limit[idx].load(Ordering::Acquire),
+            row.hard[idx].load(Ordering::Acquire),
+        ),
+        None => {
+            let soft = process_default_limit(kind);
+            (soft, soft.max(slopos_abi::quota::default_hard_limit(kind)))
+        }
     }
 }
 
@@ -439,7 +463,9 @@ pub fn account_create(id: AccountId, parent: AccountId) -> Result<(), AccountCre
         // measured RAM.
         if slot != ROOT_ACCOUNT_SLOT as usize {
             for kind in ResourceKind::ALL {
-                row.limit[kind.index()].store(process_default_limit(kind), Ordering::Relaxed);
+                let (soft, hard) = starting_limits(parent, kind);
+                row.limit[kind.index()].store(soft, Ordering::Relaxed);
+                row.hard[kind.index()].store(hard, Ordering::Relaxed);
             }
         }
         adopt(row, adopter);
@@ -535,8 +561,26 @@ pub fn account_release_by_slot(slot: u32) {
     ));
 }
 
-/// Set the ceiling for one kind: the limits boot derives, `setrlimit`'s
-/// lowering, and test fixtures.
+/// Set both ceilings for one kind, as `setrlimit` does. The caller has held
+/// `hard` to the one in force.
+pub fn set_limits(id: AccountId, kind: ResourceKind, soft: u32, hard: u32) {
+    if let Some(row) = row_for(id) {
+        row.hard[kind.index()].store(hard, Ordering::Release);
+        row.limit[kind.index()].store(soft, Ordering::Release);
+    }
+}
+
+/// Give `child` the ceilings of `spawner`, whose row it need not debit
+/// through: a started program's row hangs from its person's.
+pub fn inherit_limits(child: AccountId, spawner: AccountId) {
+    for kind in ResourceKind::ALL {
+        let (soft, hard) = starting_limits(spawner, kind);
+        set_limits(child, kind, soft, hard);
+    }
+}
+
+/// Set the ceiling charges are held to for one kind: the limits boot derives,
+/// and test fixtures.
 pub fn set_limit(id: AccountId, kind: ResourceKind, limit: u32) {
     if let Some(row) = row_for(id) {
         row.limit[kind.index()].store(limit, Ordering::Release);
@@ -873,6 +917,7 @@ fn unwind(levels: &[AccountId], kind: ResourceKind, n: u32) {
 pub struct KindStats {
     pub used: u32,
     pub limit: u32,
+    pub hard: u32,
     pub peak: u32,
     pub denials: u32,
 }
@@ -885,6 +930,7 @@ pub fn stats(id: AccountId, kind: ResourceKind) -> Option<KindStats> {
     Some(KindStats {
         used: usage_used(usage),
         limit: row.limit[idx].load(Ordering::Acquire),
+        hard: row.hard[idx].load(Ordering::Acquire),
         peak: usage_peak(usage),
         denials: row.denials[idx].load(Ordering::Acquire),
     })

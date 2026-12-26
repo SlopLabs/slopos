@@ -79,12 +79,12 @@ fn install_fd_entry(
         return Errno::EMFILE.raw();
     };
 
-    let Some(mut inner) = lock_table_slot(table) else {
+    let Some(mut inner) = lock_table_with_room(table, 0, 1) else {
         return Errno::ESRCH.raw();
     };
 
     let slot_result = {
-        match find_free_slot(&inner) {
+        match find_free_slot(&mut inner) {
             Some(slot_idx) => {
                 inner.descriptors[slot_idx] = Some(FdEntry::new(
                     open_file,
@@ -504,13 +504,10 @@ impl Drop for ForcedNonblockGuard {
 
 pub fn file_close_fd(table: FdTable, fd: c_int) -> c_int {
     let taken = with_table_slot(table, |inner| {
-        if fd < 0 || fd as usize >= FILEIO_MAX_OPEN_FILES {
-            return Err(Errno::EBADF);
-        }
-        match inner.descriptors[fd as usize].take() {
-            Some(entry) => Ok(entry),
-            None => Err(Errno::EBADF),
-        }
+        usize::try_from(fd)
+            .ok()
+            .and_then(|fd| inner.take(fd))
+            .ok_or(Errno::EBADF)
     });
     match taken {
         Some(Ok(entry)) => {
@@ -907,7 +904,7 @@ pub fn file_pipe_create(
     };
 
     let account = table.account();
-    let Some(mut inner) = lock_table_slot(table) else {
+    let Some(mut inner) = lock_table_with_room(table, 0, 2) else {
         drop(read_of);
         drop(write_of);
         return Errno::ESRCH.raw() as _;
@@ -916,7 +913,7 @@ pub fn file_pipe_create(
     let result: Result<(c_int, c_int), Errno> = (|| {
         let read_res = try_charge::<FdSlot>(account, 1).map_err(|_| Errno::EMFILE)?;
         let write_res = try_charge::<FdSlot>(account, 1).map_err(|_| Errno::EMFILE)?;
-        let read_idx = find_free_slot(&inner).ok_or(Errno::EMFILE)?;
+        let read_idx = find_free_slot(&mut inner).ok_or(Errno::EMFILE)?;
         inner.descriptors[read_idx] = Some(FdEntry::new(
             read_of.clone(),
             FdFlags {
@@ -925,10 +922,10 @@ pub fn file_pipe_create(
             },
             read_res,
         ));
-        let write_idx = match find_free_slot(&inner) {
+        let write_idx = match find_free_slot(&mut inner) {
             Some(idx) => idx,
             None => {
-                inner.descriptors[read_idx] = None;
+                inner.take(read_idx);
                 return Err(Errno::EMFILE);
             }
         };
@@ -967,30 +964,31 @@ pub fn file_dup_fd(table: FdTable, old_fd: c_int) -> c_int {
 
 fn file_dup_fd_min(table: FdTable, old_fd: c_int, min_fd: usize, cloexec: bool) -> c_int {
     let account = table.account();
-    with_table_slot(table, |inner| {
-        let Some(src) = get_fd_entry(inner, old_fd) else {
-            return Errno::EBADF.raw() as _;
-        };
-        // `try_alias` refuses a non-duplicable entry, but EMFILE would be the
-        // wrong answer for it: distinguish before charging.
-        if !src.rights.duplicate {
-            return Errno::EINVAL.raw() as _;
-        }
-        let Some(mut alias) = src.try_alias(account) else {
-            return Errno::EMFILE.raw() as _;
-        };
-        // `cloexec` is a preference on the fd number, so a dup starts it as
-        // the command says; `close_on_fork` names the description and carries over.
-        alias.cloexec = cloexec;
+    let Some(mut guard) = lock_table_with_room(table, min_fd, 1) else {
+        return Errno::ESRCH.raw() as _;
+    };
+    let inner = &mut *guard;
+    let Some(src) = get_fd_entry(inner, old_fd) else {
+        return Errno::EBADF.raw() as _;
+    };
+    // `try_alias` refuses a non-duplicable entry, but EMFILE would be the
+    // wrong answer for it: distinguish before charging.
+    if !src.rights.duplicate {
+        return Errno::EINVAL.raw() as _;
+    }
+    let Some(mut alias) = src.try_alias(account) else {
+        return Errno::EMFILE.raw() as _;
+    };
+    // `cloexec` is a preference on the fd number, so a dup starts it as
+    // the command says; `close_on_fork` names the description and carries over.
+    alias.cloexec = cloexec;
 
-        let Some(new_idx) = find_free_slot_from(inner, min_fd) else {
-            return Errno::EMFILE.raw() as _;
-        };
+    let Some(new_idx) = find_free_slot_from(inner, min_fd) else {
+        return Errno::EMFILE.raw() as _;
+    };
 
-        inner.descriptors[new_idx] = Some(alias);
-        new_idx as c_int
-    })
-    .unwrap_or(Errno::ESRCH.raw() as _)
+    inner.descriptors[new_idx] = Some(alias);
+    new_idx as c_int
 }
 
 pub fn file_dup2_fd(table: FdTable, old_fd: c_int, new_fd: c_int) -> c_int {
@@ -1028,7 +1026,8 @@ fn dup_into(table: FdTable, old_fd: c_int, new_fd: c_int, cloexec: bool, is_dup3
     }
 
     let account = table.account();
-    let outcome = with_table_slot(table, |inner| {
+    let outcome = lock_table_holding(table, new_fd as usize).map(|mut guard| {
+        let inner = &mut *guard;
         let Some(src) = get_fd_entry(inner, old_fd) else {
             return Err(Errno::EBADF);
         };
@@ -1049,7 +1048,7 @@ fn dup_into(table: FdTable, old_fd: c_int, new_fd: c_int, cloexec: bool, is_dup3
         let open_file = src.open_file.clone();
         let close_on_fork = src.close_on_fork;
 
-        let displaced = inner.descriptors[new_fd as usize].take();
+        let displaced = inner.take(new_fd as usize);
         let (mut entry, released) = match (alias, displaced) {
             (Some(alias), _) => (alias, None),
             (None, Some(previous)) => {
@@ -1754,10 +1753,10 @@ pub fn fileio_install_file_ref(table: FdTable, file: FileRef) -> c_int {
         drop(file);
         return Errno::EMFILE.raw() as _;
     };
-    let Some(mut inner) = lock_table_slot(table) else {
+    let Some(mut inner) = lock_table_with_room(table, 0, 1) else {
         return Errno::ESRCH.raw() as _;
     };
-    let Some(idx) = find_free_slot(&inner) else {
+    let Some(idx) = find_free_slot(&mut inner) else {
         drop(inner);
         drop(file);
         return Errno::EMFILE.raw() as _;
@@ -1833,12 +1832,12 @@ pub fn fileio_install_file_ref_at(
     }
     let account = table.account();
     let displaced = {
-        let Some(mut inner) = lock_table_slot(table) else {
+        let Some(mut inner) = lock_table_holding(table, target_fd as usize) else {
             drop(file);
             return Errno::ESRCH.raw() as _;
         };
         // Displace first: the charge below is then only for a new number.
-        let displaced = inner.descriptors[target_fd as usize].take();
+        let displaced = inner.take(target_fd as usize);
         let Ok(reservation) = try_charge::<FdSlot>(account, 1) else {
             inner.descriptors[target_fd as usize] = displaced;
             drop(inner);
@@ -1871,14 +1870,10 @@ pub fn fileio_install_file_ref_at(
 /// longer holds it.
 pub fn fileio_take_file_ref(table: FdTable, fd: c_int) -> Option<FileRef> {
     let entry = with_table_slot(table, |inner| {
-        if fd < 0 || fd as usize >= FILEIO_MAX_OPEN_FILES {
+        if !get_fd_entry(inner, fd)?.rights.transfer {
             return None;
         }
-        let held = inner.descriptors[fd as usize].as_ref()?;
-        if !held.rights.transfer {
-            return None;
-        }
-        inner.descriptors[fd as usize].take()
+        inner.take(fd as usize)
     })??;
     Some(FileRef {
         open_file: entry.open_file,
@@ -1893,14 +1888,11 @@ pub fn fileio_take_file_ref_matching(
     expected: &FileRef,
 ) -> Option<FileRef> {
     let entry = with_table_slot(table, |inner| {
-        if fd < 0 || fd as usize >= FILEIO_MAX_OPEN_FILES {
-            return None;
-        }
-        let held = inner.descriptors[fd as usize].as_ref()?;
+        let held = get_fd_entry(inner, fd)?;
         if !KArc::ptr_eq(&held.open_file, &expected.open_file) {
             return None;
         }
-        inner.descriptors[fd as usize].take()
+        inner.take(fd as usize)
     })??;
     Some(FileRef {
         open_file: entry.open_file,

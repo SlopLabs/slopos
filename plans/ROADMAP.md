@@ -43,7 +43,7 @@ Daily use loses a day's work to any of these.
 
 | Work | Size | Why |
 |------|------|-----|
-| Limits that fit the machine | M | Fixed and never raisable: 4 GiB of address space and 256 descriptors a process; 1024 open files, 128 `AF_UNIX` sockets, 64 memfds and 64 TCP connections (4 a shard) a machine |
+| A damaged root repairs itself at startup | M | The disk is marked, and only `e2fsck` from the installer's rescue shell clears it. What `e2fsck -p` holds safe is mended before the root is mounted, what it does not is asked about |
 | Clean mapped file pages are reclaimed | L | *(KI)* A large link dies on a refused fault |
 | A missing input is a skip, not `ok` | S | `ci-suite` has no toolchain image and its rungs report `ok` with a reason, so self-hosting broke for six weeks unseen |
 | A gate for what SlopOS's own tools lack | S | A script the guest's build runs may name only programs and options the base or the toolchain has. Seconds, and it would have caught `sort -z` and `od` |

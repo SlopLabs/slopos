@@ -48,7 +48,11 @@ use crate::vfs::traits::{FileSystem, InodeId, same_filesystem};
 /// Above the system-wide open-vnode limit, so exhausting this needs more open
 /// *inodes* than there are open vnodes, which cannot happen through the
 /// descriptor path alone.
-const MAX_TRACKED: usize = 2048;
+const MAX_TRACKED: usize = crate::vfs_file_ops::MAX_OPEN_VNODES + 1024;
+
+/// Every open and close looks its inode up with interrupts off, so a lookup
+/// reads one bucket, not every open file of the machine.
+const BUCKETS: usize = 256;
 
 struct Tracked {
     fs: &'static dyn FileSystem,
@@ -66,11 +70,60 @@ struct Tracked {
     releasable: bool,
 }
 
+struct OpenInodes {
+    buckets: [KVec<Tracked>; BUCKETS],
+    len: usize,
+}
+
+impl OpenInodes {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { KVec::new() }; BUCKETS],
+            len: 0,
+        }
+    }
+
+    fn bucket(inode: InodeId) -> usize {
+        // A base's inodes differ by generation in the high half.
+        (inode ^ (inode >> 32)) as usize % BUCKETS
+    }
+
+    fn find(&mut self, fs: &'static dyn FileSystem, inode: InodeId) -> Option<&mut Tracked> {
+        self.buckets[Self::bucket(inode)]
+            .iter_mut()
+            .find(|e| e.inode == inode && same_filesystem(e.fs, fs))
+    }
+
+    /// `false` when the table is full or the kernel out of memory.
+    fn insert(&mut self, entry: Tracked) -> bool {
+        let placed =
+            self.len < MAX_TRACKED && self.buckets[Self::bucket(entry.inode)].push(entry).is_ok();
+        self.len += usize::from(placed);
+        placed
+    }
+
+    /// Drop `inode`'s entry if it holds neither a reference nor an obligation.
+    fn prune(&mut self, fs: &'static dyn FileSystem, inode: InodeId) {
+        let bucket = &mut self.buckets[Self::bucket(inode)];
+        let idle = bucket.iter().position(|e| {
+            e.inode == inode && same_filesystem(e.fs, fs) && e.refs == 0 && !e.detached
+        });
+        if let Some(at) = idle {
+            bucket.swap_remove(at);
+            self.len -= 1;
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Tracked> {
+        self.buckets.iter().flat_map(|bucket| bucket.iter())
+    }
+}
+
 /// A *spinning* lock, and it must stay one: every operation is a bounded scan
 /// with no I/O in it, and the release path runs from a `Drop` that the
 /// task-exit path reaches under a preempt guard.
-static TRACKED: SpinLock<KVec<Tracked>> = SpinLock::new(
-    KVec::new(),
+static TRACKED: SpinLock<OpenInodes> = SpinLock::new(
+    OpenInodes::new(),
     lock_class!("VFS_OPEN_INODES", LOCK_LEVEL_RESOURCE),
 );
 
@@ -93,19 +146,6 @@ static PLACEHOLDER_REFUSED: InitFlag = InitFlag::new();
 /// One-shot, for a filesystem that defers frees with nothing to run them.
 static UNDRAINABLE_REPORTED: InitFlag = InitFlag::new();
 
-fn find(table: &KVec<Tracked>, fs: &'static dyn FileSystem, inode: InodeId) -> Option<usize> {
-    table
-        .iter()
-        .position(|e| e.inode == inode && same_filesystem(e.fs, fs))
-}
-
-/// Drop an entry that holds neither a reference nor an obligation.
-fn prune(table: &mut KVec<Tracked>, idx: usize) {
-    if table[idx].refs == 0 && !table[idx].detached {
-        table.swap_remove(idx);
-    }
-}
-
 /// Why [`open_ref`] refused. The two reasons are different errors to the
 /// caller: a name that is gone is `ENOENT`, and a table with no room is
 /// `ENFILE`. Collapsing them would tell a process racing an `unlink` that the
@@ -122,38 +162,38 @@ pub enum OpenRefError {
 /// into a failed open.
 pub fn open_ref(fs: &'static dyn FileSystem, inode: InodeId) -> Result<(), OpenRefError> {
     let mut table = TRACKED.lock();
-    if let Some(idx) = find(&table, fs, inode) {
+    if let Some(entry) = table.find(fs, inode) {
         // A detached inode reached through a path is a lookup that raced the
         // unlink. Refusing is what `open(2)` reports for a name that is gone,
         // and it keeps a reference off a record whose free may already be in
         // flight.
-        if table[idx].detached {
+        if entry.detached {
             return Err(OpenRefError::Detached);
         }
-        table[idx].refs += 1;
+        entry.refs += 1;
         return Ok(());
     }
-    if table.len() >= MAX_TRACKED {
-        return Err(OpenRefError::TableFull);
+    let placed = table.insert(Tracked {
+        fs,
+        inode,
+        refs: 1,
+        removing: false,
+        detached: false,
+        releasable: false,
+    });
+    if placed {
+        Ok(())
+    } else {
+        Err(OpenRefError::TableFull)
     }
-    table
-        .push(Tracked {
-            fs,
-            inode,
-            refs: 1,
-            removing: false,
-            detached: false,
-            releasable: false,
-        })
-        .map_err(|_| OpenRefError::TableFull)
 }
 
 /// Take another reference on a vnode the caller holds open, which its last
 /// name may have left: no free is in flight while the caller's stands.
 pub fn hold_ref(fs: &'static dyn FileSystem, inode: InodeId) -> Result<(), OpenRefError> {
     let mut table = TRACKED.lock();
-    if let Some(idx) = find(&table, fs, inode) {
-        table[idx].refs += 1;
+    if let Some(entry) = table.find(fs, inode) {
+        entry.refs += 1;
         return Ok(());
     }
     drop(table);
@@ -167,20 +207,19 @@ pub fn hold_ref(fs: &'static dyn FileSystem, inode: InodeId) -> Result<(), OpenR
 /// (a filesystem whose free cannot block) or wake the thread that will.
 pub fn close_ref(fs: &'static dyn FileSystem, inode: InodeId) -> bool {
     let mut table = TRACKED.lock();
-    let Some(idx) = find(&table, fs, inode) else {
+    let Some(entry) = table.find(fs, inode) else {
         return false;
     };
-    table[idx].refs = table[idx].refs.saturating_sub(1);
+    entry.refs = entry.refs.saturating_sub(1);
     // `removing` is what keeps this from queueing a free the in-flight removal
     // has not finished deciding on; `end_removal` re-checks the count and
     // queues it then.
-    if table[idx].refs == 0 && table[idx].detached && !table[idx].removing && !table[idx].releasable
-    {
-        table[idx].releasable = true;
+    if entry.refs == 0 && entry.detached && !entry.removing && !entry.releasable {
+        entry.releasable = true;
         RELEASABLE.fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    prune(&mut table, idx);
+    table.prune(fs, inode);
     false
 }
 
@@ -202,26 +241,23 @@ pub fn close_ref(fs: &'static dyn FileSystem, inode: InodeId) -> bool {
 /// is out of memory is worse than the window.
 pub fn begin_removal(fs: &'static dyn FileSystem, inode: InodeId) -> DetachPlan {
     let mut table = TRACKED.lock();
-    if let Some(idx) = find(&table, fs, inode) {
-        table[idx].detached = true;
-        table[idx].removing = true;
-        return if table[idx].refs == 0 {
+    if let Some(entry) = table.find(fs, inode) {
+        entry.detached = true;
+        entry.removing = true;
+        return if entry.refs == 0 {
             DetachPlan::FreeNow
         } else {
             DetachPlan::Deferred
         };
     }
-    let placed = table.len() < MAX_TRACKED
-        && table
-            .push(Tracked {
-                fs,
-                inode,
-                refs: 0,
-                removing: true,
-                detached: true,
-                releasable: false,
-            })
-            .is_ok();
+    let placed = table.insert(Tracked {
+        fs,
+        inode,
+        refs: 0,
+        removing: true,
+        detached: true,
+        releasable: false,
+    });
     drop(table);
     if !placed {
         // Once per boot: the condition that produces this produces it in bulk.
@@ -274,24 +310,24 @@ pub fn end_removal(fs: &'static dyn FileSystem, inode: InodeId, outcome: Removal
 
 fn close_removal(fs: &'static dyn FileSystem, inode: InodeId, outcome: RemovalOutcome) -> bool {
     let mut table = TRACKED.lock();
-    let Some(idx) = find(&table, fs, inode) else {
+    let Some(entry) = table.find(fs, inode) else {
         return false;
     };
-    table[idx].removing = false;
+    entry.removing = false;
     match outcome {
         RemovalOutcome::Nothing => {
-            table[idx].detached = false;
-            prune(&mut table, idx);
+            entry.detached = false;
+            table.prune(fs, inode);
             false
         }
         RemovalOutcome::Deferred => {
-            table[idx].detached = true;
+            entry.detached = true;
             // A close that landed inside the removal scope leaves the entry at
             // zero references with the free still owed, and nothing else comes
             // back for it — `close_ref` deliberately queued nothing while
             // `removing` was set. This is where that free is queued.
-            if table[idx].refs == 0 && !table[idx].releasable {
-                table[idx].releasable = true;
+            if entry.refs == 0 && !entry.releasable {
+                entry.releasable = true;
                 RELEASABLE.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
@@ -301,8 +337,10 @@ fn close_removal(fs: &'static dyn FileSystem, inode: InodeId, outcome: RemovalOu
 }
 
 fn removing(fs: &'static dyn FileSystem, inode: InodeId) -> bool {
-    let table = TRACKED.lock();
-    find(&table, fs, inode).is_some_and(|idx| table[idx].removing)
+    TRACKED
+        .lock()
+        .find(fs, inode)
+        .is_some_and(|entry| entry.removing)
 }
 
 /// Wait out a removal of `inode`'s last name that a walk raced, so the walk
@@ -365,10 +403,13 @@ pub fn releasable_count() -> usize {
 /// given record, so a deferred free runs once.
 fn take_releasable(fs: &'static dyn FileSystem) -> Option<InodeId> {
     let mut table = TRACKED.lock();
-    let idx = table
-        .iter()
-        .position(|e| e.releasable && same_filesystem(e.fs, fs))?;
-    let entry = table.swap_remove(idx);
+    let entry = table.buckets.iter_mut().find_map(|bucket| {
+        let at = bucket
+            .iter()
+            .position(|e| e.releasable && same_filesystem(e.fs, fs))?;
+        Some(bucket.swap_remove(at))
+    })?;
+    table.len -= 1;
     RELEASABLE.fetch_sub(1, Ordering::Relaxed);
     Some(entry.inode)
 }
@@ -394,14 +435,16 @@ pub fn drain_releasable(fs: &'static dyn FileSystem) -> usize {
 /// reset. The on-disk list is what carries the obligation across a mount.
 pub fn forget_filesystem(fs: &'static dyn FileSystem) {
     let mut table = TRACKED.lock();
-    let mut i = table.len();
-    while i > 0 {
-        i -= 1;
-        if same_filesystem(table[i].fs, fs) {
-            if table[i].releasable {
-                RELEASABLE.fetch_sub(1, Ordering::Relaxed);
+    let table = &mut *table;
+    for bucket in &mut table.buckets {
+        for i in (0..bucket.len()).rev() {
+            if same_filesystem(bucket[i].fs, fs) {
+                if bucket[i].releasable {
+                    RELEASABLE.fetch_sub(1, Ordering::Relaxed);
+                }
+                bucket.swap_remove(i);
+                table.len -= 1;
             }
-            table.swap_remove(i);
         }
     }
 }
@@ -428,5 +471,5 @@ pub fn any_open(fs: &'static dyn FileSystem, test: impl Fn(InodeId) -> bool) -> 
 
 /// Tracked inodes: open, detached, or both.
 pub fn tracked_count() -> usize {
-    TRACKED.lock().len()
+    TRACKED.lock().len
 }

@@ -21,11 +21,12 @@ use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, SpinLock};
 use crate::page_alloc::{alloc_kernel_pages, free_page_frame};
 use crate::paging_defs::PAGE_SIZE_4KB;
 
-const MAX_MEMFDS: usize = 64;
+const MAX_MEMFDS: usize = 1024;
 
 /// Slot-index bit width in the packed fd handle; the remaining bits hold the
-/// generation (see [`Handle::pack`]). 8 bits cover MAX_MEMFDS (≤ 256) slots.
-const SLOT_BITS: u32 = 8;
+/// generation (see [`Handle::pack`]).
+const SLOT_BITS: u32 = 10;
+const _: () = assert!(MAX_MEMFDS <= 1 << SLOT_BITS);
 
 const MAX_MEMFD_SIZE: usize = 64 * 1024 * 1024;
 

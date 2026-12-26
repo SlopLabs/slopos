@@ -127,7 +127,7 @@ impl AncillaryQueue {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct PairHandle(u8);
+pub(super) struct PairHandle(u16);
 
 /// Shared state owned jointly by both halves of a connected AF_UNIX pair.
 ///
@@ -223,7 +223,7 @@ impl PairTable {
         for (idx, slot) in self.pairs.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(ConnectionPair::new()?);
-                return Ok(Some(PairHandle(idx as u8)));
+                return Ok(Some(PairHandle(idx as u16)));
             }
         }
         Ok(None)

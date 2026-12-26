@@ -33,7 +33,7 @@ use crate::syscall::context::SyscallContext;
 use crate::syscall::signal::{finish_sigmask_wait, swap_sigmask_for_wait};
 use slopos_ostd::authority::Seal;
 
-const SELECT_MAX_FDS: usize = 256;
+use slopos_abi::quota::MAX_PROCESS_FDS;
 
 type IoctlResult = Result<u64, ()>;
 
@@ -432,24 +432,19 @@ fn wait_sigmask(ptr: u64, size: u64) -> Result<Option<SigSet>, Errno> {
 fn poll_fds(pid: FdTable, base_ptr: u64, nfds: usize, timeout_ms: i64) -> Result<u64, Errno> {
     // No array at all is `poll(NULL, 0, t)`, a sleep; a null one that claims
     // entries faults at its first copy.
-    if nfds > SELECT_MAX_FDS {
+    if nfds > MAX_PROCESS_FDS {
         return Err(Errno::EINVAL);
     }
 
     let start_ms = slopos_kernel_services::platform::get_time_ms();
 
-    #[derive(slopos_ostd::Zeroable)]
-    #[repr(C)]
-    struct PollScratch {
-        cached_revents: [u16; SELECT_MAX_FDS],
-        poll_fds: [UserPollFd; SELECT_MAX_FDS],
-        registered_ofis: [u64; SELECT_MAX_FDS],
-    }
-    let mut scratch_box = slopos_ostd::KBox::<PollScratch>::zeroed().map_err(|_| Errno::ENOMEM)?;
-    let scratch: &mut PollScratch = &mut *scratch_box;
-    let cached_revents = &mut scratch.cached_revents;
-    let poll_fds: &mut [UserPollFd] = &mut scratch.poll_fds;
-    let registered_ofis = &mut scratch.registered_ofis;
+    let no_memory = |_| Errno::ENOMEM;
+    let mut revents = slopos_ostd::KVec::<u16>::zeroed(nfds).map_err(no_memory)?;
+    let mut fds = slopos_ostd::KVec::<UserPollFd>::zeroed(nfds).map_err(no_memory)?;
+    let mut ofis = slopos_ostd::KVec::<u64>::zeroed(nfds).map_err(no_memory)?;
+    let cached_revents: &mut [u16] = &mut revents;
+    let poll_fds: &mut [UserPollFd] = &mut fds;
+    let registered_ofis: &mut [u64] = &mut ofis;
 
     // Whole call, not per iteration: the token must be live before the first
     // `file_poll_fused` registers and outlast the last unregistration, or a
@@ -612,12 +607,12 @@ fn select_fds(
         wr_ptr,
         ex_ptr,
     } = *sets;
-    if nfds > SELECT_MAX_FDS {
+    if nfds > MAX_PROCESS_FDS {
         return Err(Errno::EINVAL);
     }
 
     let bytes_len = fdset_bytes_len(nfds);
-    const FDSET_BYTES: usize = SELECT_MAX_FDS / 8;
+    const FDSET_BYTES: usize = MAX_PROCESS_FDS / 8;
     #[derive(slopos_ostd::Zeroable)]
     #[repr(C)]
     struct SelectScratch {
@@ -627,11 +622,12 @@ fn select_fds(
         read_out: [u8; FDSET_BYTES],
         write_out: [u8; FDSET_BYTES],
         except_out: [u8; FDSET_BYTES],
-        registered_ofis: [u64; SELECT_MAX_FDS],
     }
     let mut scratch_box =
         slopos_ostd::KBox::<SelectScratch>::zeroed().map_err(|_| Errno::ENOMEM)?;
     let scratch: &mut SelectScratch = &mut *scratch_box;
+    let mut ofis = slopos_ostd::KVec::<u64>::zeroed(nfds).map_err(|_| Errno::ENOMEM)?;
+    let registered_ofis: &mut [u64] = &mut ofis;
 
     if rd_ptr != 0 {
         let in_bytes = OstdUserBytes::try_new(rd_ptr, bytes_len).map_err(|_| Errno::EFAULT)?;
@@ -664,7 +660,6 @@ fn select_fds(
         read_out,
         write_out,
         except_out,
-        registered_ofis,
     } = scratch;
 
     // See `poll_fds` for why the token spans the whole call.

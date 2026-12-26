@@ -29,9 +29,11 @@ use slopos_ostd::handle::Handle;
 use slopos_ostd::process::quota::{Charge, Reservation, try_charge};
 use slopos_ostd::process::{AccountId, Process, ProcessId, root_account};
 
-/// Descriptors a process may hold at once — this kernel's `RLIMIT_NOFILE`, and
-/// the length of every per-process descriptor table.
-pub(super) const FILEIO_MAX_OPEN_FILES: usize = 256;
+/// The longest a descriptor table grows, whatever `RLIMIT_NOFILE` says.
+pub(super) const FILEIO_MAX_OPEN_FILES: usize = slopos_abi::quota::MAX_PROCESS_FDS;
+
+/// The length a descriptor table starts at, which most never outgrow.
+pub(super) const FIRST_DESCRIPTORS: usize = 64;
 
 /// A descriptor's open mode. Public because it travels out with the fd's
 /// handle: `mmap(MAP_SHARED, PROT_WRITE)` is a write path too, and answers to
@@ -467,17 +469,45 @@ pub(super) struct FileTableSlotInner {
     /// `PROCESS_TABLES` spine does not scale descriptor capacity by
     /// `MAX_PROCESSES`, and so the array is built and freed off the slot lock.
     pub(super) descriptors: KVec<Option<FdEntry>>,
+    /// Every number below it is taken, so finding the lowest free one does not
+    /// walk a table of thousands. Only [`find_free_slot_from`] raises it and
+    /// only [`Self::take`] lowers it.
+    all_taken_below: usize,
 }
 
-/// A zero-filled descriptor array, built before any slot lock is taken. Every
-/// caller is a process-creation path that already fails creation when it cannot
-/// get a slot, so there is nowhere this has to succeed.
-pub(super) fn new_descriptor_table() -> Option<KVec<Option<FdEntry>>> {
-    let mut table = KVec::with_capacity(FILEIO_MAX_OPEN_FILES).ok()?;
-    for _ in 0..FILEIO_MAX_OPEN_FILES {
+impl FileTableSlotInner {
+    /// Empty number `fd`. The one way out of the table, so no number is freed
+    /// below [`Self::all_taken_below`] unseen.
+    pub(super) fn take(&mut self, fd: usize) -> Option<FdEntry> {
+        let entry = self.descriptors.get_mut(fd)?.take()?;
+        self.all_taken_below = self.all_taken_below.min(fd);
+        Some(entry)
+    }
+
+    /// Install a table no number of which is known to be taken.
+    pub(super) fn begin(&mut self, descriptors: KVec<Option<FdEntry>>) {
+        self.in_use = true;
+        self.descriptors = descriptors;
+        self.all_taken_below = 0;
+    }
+}
+
+/// An empty descriptor array of `len` numbers, built before any slot lock is
+/// taken.
+pub(super) fn new_descriptor_table(len: usize) -> Option<KVec<Option<FdEntry>>> {
+    let mut table = KVec::with_capacity(len).ok()?;
+    for _ in 0..len {
         table.push(None).ok()?;
     }
     Some(table)
+}
+
+/// The table length that holds `numbers` descriptors, doubling so a program
+/// opening one after another copies its table a handful of times.
+pub(super) fn descriptor_table_len(numbers: usize) -> usize {
+    numbers
+        .clamp(FIRST_DESCRIPTORS, FILEIO_MAX_OPEN_FILES)
+        .next_power_of_two()
 }
 
 impl FileTableSlot {
@@ -493,6 +523,7 @@ impl FileTableSlot {
                 FileTableSlotInner {
                     in_use,
                     descriptors: KVec::new(),
+                    all_taken_below: 0,
                 },
                 class,
             ),
@@ -690,6 +721,73 @@ pub(super) fn lock_table_slot(
     Some(guard)
 }
 
+/// [`lock_table_slot`] with the table grown first until `enough` holds, or as
+/// far as `numbers` descriptors: past the longest table, or out of memory, it
+/// comes back as it is and the caller finds no number free.
+fn lock_table_grown(
+    table: FdTable,
+    numbers: impl Fn(&FileTableSlotInner) -> usize,
+    enough: impl Fn(&FileTableSlotInner) -> bool,
+) -> Option<SpinLockGuard<'static, FileTableSlotInner>> {
+    loop {
+        let guard = lock_table_slot(table)?;
+        let len = descriptor_table_len(numbers(&guard));
+        if enough(&guard) || len <= guard.descriptors.len() {
+            return Some(guard);
+        }
+        // Built and freed off the lock, which another opener may take
+        // meanwhile; the next round asks again.
+        drop(guard);
+        let Some(mut grown) = new_descriptor_table(len) else {
+            return lock_table_slot(table);
+        };
+        let mut guard = lock_table_slot(table)?;
+        if guard.descriptors.len() < len {
+            for (to, from) in grown.iter_mut().zip(guard.descriptors.iter_mut()) {
+                *to = from.take();
+            }
+            core::mem::swap(&mut guard.descriptors, &mut grown);
+        }
+        drop(guard);
+    }
+}
+
+/// Lock `table` with `count` free numbers from `min_fd` up, as far as it can
+/// hold them.
+pub(super) fn lock_table_with_room(
+    table: FdTable,
+    min_fd: usize,
+    count: usize,
+) -> Option<SpinLockGuard<'static, FileTableSlotInner>> {
+    let free = |inner: &FileTableSlotInner| {
+        inner
+            .descriptors
+            .iter()
+            .skip(min_fd.max(inner.all_taken_below))
+            .filter(|entry| entry.is_none())
+            .take(count)
+            .count()
+    };
+    lock_table_grown(
+        table,
+        |inner| match min_fd {
+            0..FILEIO_MAX_OPEN_FILES => inner.descriptors.len().max(min_fd) + count - free(inner),
+            _ => 0,
+        },
+        |inner| free(inner) == count,
+    )
+}
+
+/// Lock `table` with number `fd` in it, taken or free. `fd` is below
+/// [`FILEIO_MAX_OPEN_FILES`].
+pub(super) fn lock_table_holding(
+    table: FdTable,
+    fd: usize,
+) -> Option<SpinLockGuard<'static, FileTableSlotInner>> {
+    lock_table_grown(table, |_| fd + 1, |inner| fd < inner.descriptors.len())
+        .filter(|inner| fd < inner.descriptors.len())
+}
+
 /// A strong [`KArc<OpenFile>`] captured under the per-process slot lock, so I/O
 /// proceeds off-lock and a concurrent `close` dropping the fd-table alias
 /// cannot tear the file down mid-operation. Position and status flags are read
@@ -742,17 +840,17 @@ pub(super) fn get_fd_entry_mut(inner: &mut FileTableSlotInner, fd: c_int) -> Opt
     inner.descriptors[fd as usize].as_mut()
 }
 
-pub(super) fn find_free_slot(inner: &FileTableSlotInner) -> Option<usize> {
+pub(super) fn find_free_slot(inner: &mut FileTableSlotInner) -> Option<usize> {
     find_free_slot_from(inner, 0)
 }
 
-pub(super) fn find_free_slot_from(inner: &FileTableSlotInner, min_fd: usize) -> Option<usize> {
-    for idx in min_fd..inner.descriptors.len() {
-        if inner.descriptors[idx].is_none() {
-            return Some(idx);
-        }
+pub(super) fn find_free_slot_from(inner: &mut FileTableSlotInner, min_fd: usize) -> Option<usize> {
+    let from = min_fd.max(inner.all_taken_below);
+    let free = (from..inner.descriptors.len()).find(|&fd| inner.descriptors[fd].is_none());
+    if from == inner.all_taken_below {
+        inner.all_taken_below = free.unwrap_or(inner.descriptors.len());
     }
-    None
+    free
 }
 
 /// Build a `KArc<OpenFile>` owning `backing`. On allocation failure `backing`

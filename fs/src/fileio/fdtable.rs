@@ -57,23 +57,25 @@ fn bootstrap_console_fds(
     inner.descriptors[2] = Some(FdEntry::new(stderr, FdFlags::NONE, stderr_res));
 }
 
-/// Lift the lowest-numbered descriptor out of `slot`, holding its lock for
-/// exactly that long: an `OpenFile` teardown reaches an arbitrary backing
+/// Lift the lowest-numbered descriptor from `next` up out of `slot`, holding
+/// its lock for exactly that long: an `OpenFile` teardown reaches an arbitrary backing
 /// release — a socket passed over a socket recurses back into this module — so
 /// none of it may run under the table lock, and collecting the entries first
 /// would grow a vector under a cli-lock.
-fn take_next_descriptor(slot: &'static FileTableSlot) -> Option<FdEntry> {
+fn take_next_descriptor(slot: &'static FileTableSlot, next: &mut usize) -> Option<FdEntry> {
     let mut inner = slot.inner.lock();
-    inner.descriptors.iter_mut().find_map(|entry| entry.take())
+    let (fd, entry) =
+        (*next..inner.descriptors.len()).find_map(|fd| inner.take(fd).map(|entry| (fd, entry)))?;
+    *next = fd + 1;
+    Some(entry)
 }
 
 /// Create a console-bootstrapped fd table for `process`. Returns 0, or -1 if it
 /// already has one or its handle no longer resolves — an existing table is a
 /// refusal rather than a silent success.
 pub fn fileio_create_table_for_process(process: Handle<Process>) -> i32 {
-    // Built before the slot is claimed: the array is the table's one
-    // allocation, and it must not happen under the slot lock.
-    let Some(descriptors) = new_descriptor_table() else {
+    // Built before the slot is claimed: it must not happen under the slot lock.
+    let Some(descriptors) = new_descriptor_table(FIRST_DESCRIPTORS) else {
         return -1;
     };
     let Some(slot) = claim_process_slot(process) else {
@@ -82,8 +84,7 @@ pub fn fileio_create_table_for_process(process: Handle<Process>) -> i32 {
     let external_ops = with_open_files(|state| state.external_ops);
     let account = account_of(process);
     let mut inner = slot.inner.lock();
-    inner.in_use = true;
-    inner.descriptors = descriptors;
+    inner.begin(descriptors);
     bootstrap_console_fds(&mut inner, &external_ops, account);
     0
 }
@@ -134,15 +135,14 @@ fn process_id_of(handle: Handle<Process>) -> u32 {
 /// Create an empty fd table — no console bootstrap: spawn's fd-action
 /// allow-list installs every descriptor the child inherits. Returns 0 or -1.
 pub fn fileio_create_empty_table_for_process(process: Handle<Process>) -> i32 {
-    let Some(descriptors) = new_descriptor_table() else {
+    let Some(descriptors) = new_descriptor_table(FIRST_DESCRIPTORS) else {
         return -1;
     };
     let Some(slot) = claim_process_slot(process) else {
         return -1;
     };
     let mut inner = slot.inner.lock();
-    inner.in_use = true;
-    inner.descriptors = descriptors;
+    inner.begin(descriptors);
     0
 }
 
@@ -179,7 +179,8 @@ fn destroy_table_in_slot(slot: &'static FileTableSlot, owner: Handle<Process>) {
         // drain below can release the lock between entries without racing one.
         inner.in_use = false;
     }
-    while let Some(entry) = take_next_descriptor(slot) {
+    let mut next = 0;
+    while let Some(entry) = take_next_descriptor(slot, &mut next) {
         drop(entry);
     }
     // POSIX record locks are owned by the process, not by a description, so
@@ -231,7 +232,9 @@ pub fn fileio_clone_table_for_process(src: FdTable, dst: Handle<Process>) -> i32
         }
     }
 
-    let Some(descriptors) = new_descriptor_table() else {
+    // The snapshot is in descriptor order.
+    let numbers = snapshot.last().map_or(0, |&(fd, _)| fd + 1);
+    let Some(descriptors) = new_descriptor_table(descriptor_table_len(numbers)) else {
         drop(snapshot);
         return -1;
     };
@@ -242,8 +245,7 @@ pub fn fileio_clone_table_for_process(src: FdTable, dst: Handle<Process>) -> i32
 
     {
         let mut dst_inner = dst_slot.inner.lock();
-        dst_inner.in_use = true;
-        dst_inner.descriptors = descriptors;
+        dst_inner.begin(descriptors);
         for (fd, entry) in snapshot {
             dst_inner.descriptors[fd] = Some(entry);
         }
@@ -261,9 +263,9 @@ pub fn fileio_close_on_exec(table: FdTable) {
             return;
         }
         let mut closed: KVec<FdEntry> = KVec::new();
-        for slot in inner.descriptors.iter_mut() {
-            let take = matches!(slot, Some(e) if e.cloexec);
-            if take && let Some(entry) = slot.take() {
+        for fd in 0..inner.descriptors.len() {
+            let take = matches!(&inner.descriptors[fd], Some(e) if e.cloexec);
+            if take && let Some(entry) = inner.take(fd) {
                 let _ = closed.push(entry);
             }
         }

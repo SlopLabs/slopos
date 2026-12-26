@@ -62,7 +62,7 @@ pub fn getrlimit(resource: u32, rlim: &mut RLimit) -> c_int {
     prlimit(0, resource, None, Some(rlim))
 }
 
-/// Lowering succeeds; raising the hard limit is `EPERM`.
+/// The soft limit moves up to the hard one; raising the hard one is `EPERM`.
 pub fn setrlimit(resource: u32, rlim: &RLimit) -> c_int {
     prlimit(0, resource, Some(rlim), None)
 }

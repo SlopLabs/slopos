@@ -6,8 +6,8 @@ use super::MAX_UNIX_SOCKETS;
 use super::slot::UnixSlot;
 
 /// Slot-index bit width in the packed fd handle; the rest hold the generation.
-/// 8 bits cover [`MAX_UNIX_SOCKETS`] slots.
-pub(super) const SLOT_BITS: u32 = 8;
+pub(super) const SLOT_BITS: u32 = 10;
+const _: () = assert!(MAX_UNIX_SOCKETS <= 1 << SLOT_BITS);
 
 /// Opaque handle identifying an AF_UNIX socket slot.
 ///

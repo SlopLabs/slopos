@@ -1378,7 +1378,7 @@ define_syscall!(syscall_prlimit64
     -> Result<(), Errno>
 {
     use slopos_abi::quota::{RLIM64_INFINITY, RLimit64, rlimit_mapping};
-    use slopos_ostd::process::quota::{KindStats, NO_LIMIT, set_limit, stats};
+    use slopos_ostd::process::quota::{KindStats, NO_LIMIT, set_limits, stats};
 
     let process = process_id.process().ok_or(Errno::ESRCH)?;
     // Self only: narrower than Linux, which lets a process with all of the
@@ -1394,6 +1394,7 @@ define_syscall!(syscall_prlimit64
     let current = stats(account, mapping.kind).unwrap_or(KindStats {
         used: 0,
         limit: slopos_abi::quota::default_process_limit(mapping.kind),
+        hard: slopos_abi::quota::default_hard_limit(mapping.kind),
         peak: 0,
         denials: 0,
     });
@@ -1409,12 +1410,11 @@ define_syscall!(syscall_prlimit64
     // in force when it was made rather than what it just installed.
     if old_ptr != 0 {
         let out = OstdUserPtr::<RLimit64>::try_new(old_ptr).map_err(|_| Errno::EFAULT)?;
-        // Soft and hard are the same number: there is no privileged path to
-        // raise one above the other, so reporting them apart would imply
-        // headroom that cannot be claimed.
-        let value = publish(current.limit);
-        copy_to_user(out, &RLimit64 { rlim_cur: value, rlim_max: value })
-            .map_err(|_| Errno::EFAULT)?;
+        let limits = RLimit64 {
+            rlim_cur: publish(current.limit),
+            rlim_max: publish(current.hard),
+        };
+        copy_to_user(out, &limits).map_err(|_| Errno::EFAULT)?;
     }
 
     if new_ptr != 0 {
@@ -1423,17 +1423,19 @@ define_syscall!(syscall_prlimit64
         if want.rlim_cur > want.rlim_max {
             return Err(Errno::EINVAL);
         }
-        // Lowering only: raising the ceiling is the privileged operation, and
-        // granting it unconditionally would make every limit advisory.
-        if want.rlim_max > publish(current.limit) {
+        // The hard ceiling only comes down: raising it is the privileged
+        // operation, and granting it would make every limit advisory.
+        if want.rlim_max > publish(current.hard) {
             return Err(Errno::EPERM);
         }
         // Saturating, never `NO_LIMIT`: mapping an over-wide `rlim_cur` to the
         // no-limit sentinel would turn the widest possible *set* into a way to
         // switch enforcement off.
-        let scaled = want.rlim_cur / mapping.scale.max(1);
-        let requested = u32::try_from(scaled).unwrap_or(u32::MAX).min(current.limit);
-        set_limit(account, mapping.kind, requested);
+        let units = |bytes: u64, most: u32| {
+            u32::try_from(bytes / mapping.scale.max(1)).unwrap_or(u32::MAX).min(most)
+        };
+        let hard = units(want.rlim_max, current.hard);
+        set_limits(account, mapping.kind, units(want.rlim_cur, hard), hard);
     }
 
     Ok(())

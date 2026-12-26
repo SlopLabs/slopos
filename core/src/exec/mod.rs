@@ -478,15 +478,17 @@ pub fn spawn_program_with_cwd(
         // panic, a kill aborting the blocking calls — must release it here.
         let mut spawn = SpawnGuard::new(pending);
         let task_id = spawn.child_id();
-        let login = endowed.login(
-            parent_ref
-                .as_ref()
-                .and_then(|parent| parent.process())
-                .map_or(0, |process| process.login()),
-        );
+        let parent_process = parent_ref.as_ref().and_then(|parent| parent.process());
+        let login = endowed.login(parent_process.as_ref().map_or(0, |process| process.login()));
         if spawn.with_child(|child| {
             child.process().map(|process| {
                 process.set_login(login);
+                if let Some(parent) = &parent_process {
+                    slopos_ostd::process::quota::inherit_limits(
+                        process.account(),
+                        parent.account(),
+                    );
+                }
                 process.change_cred(|_| endowed.cred(&spawner.cred))
             })
         }) != Some(Some(Ok(())))

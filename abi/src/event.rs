@@ -8,7 +8,7 @@ pub const MAX_PIPES: usize = 1024;
 
 pub const MAX_TTYS: usize = 32;
 
-pub const MAX_UNIX_SOCKETS: usize = 128;
+pub const MAX_UNIX_SOCKETS: usize = 1024;
 
 /// Hash-bucket count for child-exit wait queues. Tasks share buckets; a wakeup
 /// landing on an unrelated task is rejected by that task's own exit re-check.

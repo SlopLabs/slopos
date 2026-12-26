@@ -62,7 +62,7 @@ static POLL_REG_TABLE: PollRegTable = PollRegTable {
 /// Live registrations the table will hold at once. An entry leaves only through
 /// [`poll_reg_take`], so a caller that never hands its token back holds one for
 /// the rest of the boot; the bound makes that a refusal rather than growth.
-const POLL_REG_MAX: usize = 4096;
+const POLL_REG_MAX: usize = 4 * slopos_abi::quota::MAX_PROCESS_FDS;
 
 /// Record a weak handle to `open_file` and return its opaque token, or 0 when
 /// the table is full.

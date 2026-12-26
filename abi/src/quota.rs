@@ -181,6 +181,21 @@ pub enum Refund {
     OnExitLatch,
 }
 
+/// Descriptors one process may ever hold: how far `RLIMIT_NOFILE` can be
+/// raised, and the longest `poll` and `select` take.
+pub const MAX_PROCESS_FDS: usize = 4096;
+
+/// How far a process may raise its own ceiling for this kind. Only the
+/// descriptors' starts below it: a program that keeps them in an `fd_set`
+/// breaks past 1024, so one that means to hold more says so.
+#[inline]
+pub const fn default_hard_limit(kind: ResourceKind) -> u32 {
+    match kind {
+        ResourceKind::FdSlot => MAX_PROCESS_FDS as u32,
+        _ => default_process_limit(kind),
+    }
+}
+
 /// The enforced per-process default for this kind, or [`NO_LIMIT_SENTINEL`]
 /// where no ceiling is enforced yet.
 ///
@@ -190,12 +205,12 @@ pub enum Refund {
 #[inline]
 pub const fn default_process_limit(kind: ResourceKind) -> u32 {
     match kind {
-        // The per-process descriptor table is 256 entries; measured worst 18.
-        ResourceKind::FdSlot => 256,
+        // `FD_SETSIZE`; see [`default_hard_limit`].
+        ResourceKind::FdSlot => 1024,
         // Must stay strictly above the descriptor ceiling: an `open` charges the
         // object row before the descriptor number, so an equal bound would refuse
-        // with `ENFILE` where POSIX requires `EMFILE`. Measured worst 10.
-        ResourceKind::ObjectRow => 512,
+        // with `ENFILE` where POSIX requires `EMFILE`.
+        ResourceKind::ObjectRow => MAX_PROCESS_FDS as u32 + 512,
         // Threads per process, against a global `MAX_TASKS` of 8192.
         ResourceKind::Task => 512,
         // A quarter of `MAX_PROCESSES`, as this share has always been.
@@ -208,11 +223,11 @@ pub const fn default_process_limit(kind: ResourceKind) -> u32 {
         // 8 MiB per principal — today its task stacks, at 12 pages each. Bounds
         // the memory, not the thread count, so it binds independently of `Task`.
         ResourceKind::KernelMeta => 2048,
-        // 4 GiB of *virtual* pages — `RLIMIT_AS`, not RSS. A toolchain-sized
-        // process maps multiple GiB before touching a fraction of it; what
-        // bounds physical memory is the frame allocator, and what counts frames
-        // held is `ResidentPages`.
-        ResourceKind::Pages => 1_048_576,
+        // 32 GiB of *virtual* pages — `RLIMIT_AS`, not RSS. A program reserves
+        // far more than it touches; what bounds memory is the commit ceiling.
+        // Finite because the machine's row sums these in a `u32`, 16 TiB: a
+        // person's 256 processes at this ceiling leave half of it to others.
+        ResourceKind::Pages => 8_388_608,
         // No ceiling: the honest one is a fraction of usable RAM, which `abi`
         // cannot see. A number frozen here would refuse a workload that fits.
         ResourceKind::ResidentPages => NO_LIMIT_SENTINEL,

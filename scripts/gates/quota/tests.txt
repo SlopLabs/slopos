@@ -67,9 +67,9 @@ require-phase post-userland-tests
 boot	kernelmeta	1802
 post-kernel-tests	commitpages	2564
 post-kernel-tests	custody	8
-post-kernel-tests	fdslot	256
+post-kernel-tests	fdslot	4097
 post-kernel-tests	kernelmeta	8680
-post-kernel-tests	objectrow	257
+post-kernel-tests	objectrow	4097
 post-kernel-tests	pages	539050
 post-kernel-tests	pinnedbytes	4
 post-kernel-tests	process	14
@@ -77,9 +77,9 @@ post-kernel-tests	residentpages	2308
 post-kernel-tests	task	9
 post-userland-tests	commitpages	193853
 post-userland-tests	custody	12
-post-userland-tests	fdslot	881
+post-userland-tests	fdslot	4097
 post-userland-tests	kernelmeta	102564
-post-userland-tests	objectrow	257
+post-userland-tests	objectrow	4097
 post-userland-tests	pages	1977053
 post-userland-tests	pinnedbytes	308
 post-userland-tests	process	271

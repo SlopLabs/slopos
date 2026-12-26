@@ -35,9 +35,9 @@ mod token;
 pub use arena::{
     AccountCreateError, KindStats, LedgerFault, MAX_ACCOUNT_DEPTH, NO_LIMIT, PagesReconciler,
     TryChargeError, account_count, account_create, account_depth, account_release,
-    account_release_by_slot, for_each_account, held_by, ledger_audit, quota_mode,
+    account_release_by_slot, for_each_account, held_by, inherit_limits, ledger_audit, quota_mode,
     register_pages_reconciler, reset_for_test, root, set_derived_process_limit, set_limit,
-    set_quota_mode, stats, try_charge,
+    set_limits, set_quota_mode, stats, try_charge,
 };
 pub use axis::{Refundable, ResourceAxis};
 pub use charged::{
@@ -209,6 +209,30 @@ mod tests {
         drop(held);
         assert_eq!(used(child, ResourceKind::Process), 0);
         assert_eq!(used(parent, ResourceKind::Process), 0);
+    }
+
+    #[test]
+    fn a_child_starts_with_its_spawners_ceilings() {
+        use slopos_abi::quota::{default_hard_limit, default_process_limit};
+        let _f = fixture();
+        let kind = ResourceKind::FdSlot;
+        let limits = |id| stats(id, kind).map(|s| (s.limit, s.hard));
+
+        let parent = account(1, root());
+        assert_eq!(
+            limits(parent),
+            Some((default_process_limit(kind), default_hard_limit(kind)))
+        );
+        set_limits(parent, kind, 8, 16);
+        assert_eq!(limits(account(2, parent)), Some((8, 16)));
+        // Beside it under the root, not beneath it.
+        let sibling = account(3, root());
+        assert_eq!(
+            limits(sibling),
+            Some((default_process_limit(kind), default_hard_limit(kind)))
+        );
+        inherit_limits(sibling, parent);
+        assert_eq!(limits(sibling), Some((8, 16)));
     }
 
     /// A subtree-bounded kind still names its holder: a child's commit is the

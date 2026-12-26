@@ -2744,9 +2744,9 @@ slopos_testing::stest!(name = test_basefs_refuses_a_climbing_path);
 slopos_testing::stest!(name = test_basefs_serves_files_beside_the_archive);
 slopos_testing::stest!(name = test_basefs_indexes_more_than_one_chunk);
 
-/// A process may hold `FILEIO_MAX_OPEN_FILES` descriptors and no more, which
-/// also pins that the heap-backed table is built at its full size rather than
-/// grown under whatever lock happens to be held when a descriptor arrives.
+/// A process that raised its limit as far as it goes holds
+/// `FILEIO_MAX_OPEN_FILES` descriptors and no more, its table grown from the
+/// few it started with.
 pub fn test_fileio_open_file_limit() -> TestResult {
     use crate::fileio::{FILEIO_MAX_OPEN_FILES, file_open_for_process};
     use slopos_abi::fs::O_RDONLY;
@@ -2767,6 +2767,11 @@ pub fn test_fileio_open_file_limit() -> TestResult {
         return TestResult::Fail;
     };
     let table = scratch.table();
+    slopos_ostd::process::quota::set_limit(
+        table.account(),
+        slopos_abi::quota::ResourceKind::FdSlot,
+        u32::MAX,
+    );
 
     let mut opened = 0usize;
     let mut first_failure = 0i32;
