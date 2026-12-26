@@ -46,13 +46,14 @@ Daily use loses a day's work to any of these.
 | The per-CPU page cache's corruption found | M | *(KI, idle page zeroing)* CI panicked in `prezero_idle` on 10-18, 10-20 and 11-12, twice with a cache count past 64, all after the fix in `cb41e890`. The entry's severity is too low |
 | The first-switch FPU save | S | A task switched out before its first restore saves another task's registers (`slopos-ostd/src/task/fpu_owner.rs`) |
 | "Bulk slice copy corrupts" settled | S | `image/src/lib.rs` works around it with a byte loop. Fixed since, or a bug every program can meet |
-| rustc builds the kernel in the guest | M | *(KI, High)* The nightly bump `6992d96b` landed between the last recorded guest build and the first refusal: measure there first |
 | Limits that fit the machine | M | Fixed and never raisable: 4 GiB of address space, 256 descriptors and 256 MiB of outstanding disk blocks a process; 1024 open files, 128 `AF_UNIX` sockets, 64 memfds and 64 TCP connections (4 a shard) a machine |
 | Clean mapped file pages are reclaimed | L | *(KI)* A large link dies and takes the filesystem read-only with it |
 | A refused page or one bad read is `EIO`, not a read-only root | M | `DeviceError` counts as corruption, on reads too (`fs/src/ext4/mod.rs`) |
 | Damage is recorded on disk, checked before the root mounts, and shown | M | The latch is in memory: the next boot mounts read-write over known damage |
-| CI tests what is run | M | `ci-suite` has no toolchain image, so its rungs report `ok` with a reason; no lane runs `test-selfhost`, `test-install`, `test-installer` or boots a release kernel. A missing input is a skip, and the slow lanes run nightly |
-| A nightly soak | M | Parallel builds at the memory ceiling, random kills of QEMU, `e2fsck` after each: the three largest clusters of kernel fixes |
+| A missing input is a skip, not `ok` | S | `ci-suite` has no toolchain image and its rungs report `ok` with a reason, so self-hosting broke for six weeks unseen |
+| A gate for what SlopOS's own tools lack | S | A script the guest's build runs may name only programs and options the base or the toolchain has. Seconds, and it would have caught `sort -z` and `od` |
+| One recipe for the long checks, run by hand | S | `test-selfhost`, `test-install`, `test-installer`, a release kernel's boot: on the owner's machine, before a milestone ends and after a change to the toolchain, slibc or the build |
+| A soak, run by hand | M | Parallel builds at the memory ceiling, random kills of QEMU, `e2fsck` after each: the three largest clusters of kernel fixes |
 | The commit in every kernel, base and crash record; a crash shown after the reboot | S | Without it a report from the laptop names no source |
 
 ## 2. A working day on SlopOS
@@ -224,6 +225,9 @@ it.
 
 ## Beside every milestone
 
+- CI takes no longer than it does. No integration or end-to-end run that is
+  long joins it, on a push or on a schedule: those are recipes a person runs.
+  A check earns a place in CI by taking seconds on inputs a job already has.
 - The laptop runs each milestone's build, and what it hits goes into
   `KNOWN_ISSUES.md` the same day.
 - A fix for a bug daily use found comes with the test that would have found
