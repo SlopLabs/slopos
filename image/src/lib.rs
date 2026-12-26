@@ -275,7 +275,7 @@ impl<'a> PngDecoder<'a> {
                         return Err(PngError::InvalidChunk("IDAT before IHDR"));
                     }
                     seen_idat = true;
-                    extend_vec_from_slice(&mut idat, data);
+                    idat.extend_from_slice(data);
                 }
                 b"IEND" => {
                     if data.is_empty() {
@@ -772,16 +772,8 @@ fn inflate_stored(
         });
     }
     let bytes = bits.read_bytes(len as usize)?;
-    extend_vec_from_slice(out, bytes);
+    out.extend_from_slice(bytes);
     Ok(())
-}
-
-fn extend_vec_from_slice(out: &mut Vec<u8>, bytes: &[u8]) {
-    // TODO(tech-debt): bulk slice copy corrupts in SlopOS userland; drop the byte loop when fixed.
-    out.reserve(bytes.len());
-    for &byte in bytes {
-        out.push(byte);
-    }
 }
 
 fn inflate_huffman_block(

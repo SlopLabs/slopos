@@ -26,6 +26,11 @@ const WORKER_ITERS: usize = 400;
 /// Bounded reap so a wedged child fails the case instead of hanging.
 const REAP_SPINS: usize = 400_000;
 
+const COPY_THREADS: usize = 6;
+const COPY_ROUNDS: usize = 8;
+const COPY_BYTES: usize = 2 << 20;
+const COPY_RUN_MAX: usize = 1024;
+
 // Keeps output inside the harness's `--silence-secs` budget, which aborts the whole run.
 const PROGRESS_EVERY: usize = 25;
 
@@ -222,7 +227,50 @@ fn test_concurrent_memfd_churn() -> bool {
     ok
 }
 
+/// Vector-loop copies whose stores demand-fault mid-run, on more threads than
+/// CPUs: a kernel that loses a program's vector registers across a fault or a
+/// switch leaves wrong bytes behind.
+fn test_vector_copies_survive_faults_and_switches() -> bool {
+    let threads: Vec<_> = (0..COPY_THREADS)
+        .map(|seed| std::thread::spawn(move || copy_into_fresh_pages(seed)))
+        .collect();
+    let mut ok = true;
+    for thread in threads {
+        ok &= thread.join().unwrap_or(false);
+    }
+    ok
+}
+
+fn copy_into_fresh_pages(seed: usize) -> bool {
+    let source: Vec<u8> = (0..COPY_RUN_MAX).map(|i| (i * 31 + seed) as u8).collect();
+    // Odd, so runs cross pages at every alignment.
+    let run_at = |n: usize| 65 + n * 74 % (COPY_RUN_MAX - 65);
+    for round in 0..COPY_ROUNDS {
+        // Above the allocator's mmap threshold: every round gets new pages.
+        let mut out: Vec<u8> = Vec::with_capacity(COPY_BYTES);
+        let mut runs = 0;
+        while out.len() + COPY_RUN_MAX <= COPY_BYTES {
+            out.extend_from_slice(&source[..run_at(runs)]);
+            runs += 1;
+        }
+        let mut at = 0;
+        for n in 0..runs {
+            let run = run_at(n);
+            if out[at..at + run] != source[..run] {
+                eprintln!("mm_stress: thread {seed} round {round}: bad copy at {at:#x}+{run:#x}");
+                return false;
+            }
+            at += run;
+        }
+    }
+    true
+}
+
 const CASES: &[(&str, fn() -> bool)] = &[
+    (
+        "vector_copies_survive_faults_and_switches",
+        test_vector_copies_survive_faults_and_switches,
+    ),
     (
         "memfd_survives_unmap_while_open",
         test_memfd_survives_unmap_while_open,
