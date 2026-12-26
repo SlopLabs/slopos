@@ -10,13 +10,14 @@ use slopos_chrome_core::indicator::indicator_for;
 use slopos_chrome_core::netstate::NetIndicatorState;
 use slopos_chrome_core::status::{BAR_HEIGHT, StatusItemSpec, StatusKind, StatusSlot};
 use slopos_gfx::rounded::Rounded;
-use slopos_theme_core::{State, TextRole, radius, space};
+use slopos_theme_core::{Icon, State, TextRole, Tone, radius, space};
 
 use crate::gfx::{DamageRect, DrawBuffer};
 
 const CLOCK_INDEX: usize = 0;
 const NETWORK_INDEX: usize = 1;
-pub const STATUS_ITEM_COUNT: usize = 2;
+const DISK_INDEX: usize = 2;
+pub const STATUS_ITEM_COUNT: usize = 3;
 
 const ROLE: TextRole = TextRole::Label;
 const ICON: i32 = ROLE.style().icon;
@@ -63,6 +64,7 @@ impl StatusItems {
             specs: [
                 StatusItemSpec::hidden(StatusKind::Clock),
                 StatusItemSpec::hidden(StatusKind::Network),
+                StatusItemSpec::hidden(StatusKind::Disk),
             ],
             clock: String::new(),
             net: NetIndicatorState::Disconnected,
@@ -100,6 +102,13 @@ impl StatusItems {
         spec.revision = spec.revision.wrapping_add(1);
     }
 
+    pub fn set_disk_trouble(&mut self, trouble: bool) {
+        let spec = &mut self.specs[DISK_INDEX];
+        spec.present = trouble;
+        spec.width = ICON;
+        spec.revision = spec.revision.wrapping_add(1);
+    }
+
     pub fn draw(&self, buf: &mut DrawBuffer, slot: &StatusSlot, hovered: bool, clip: &DamageRect) {
         let theme = slopos_theme_core::current();
         if hovered {
@@ -124,6 +133,11 @@ impl StatusItems {
                 let (icon, tone) = indicator_for(self.net);
                 let y = (BAR_HEIGHT - ICON) / 2;
                 icons::draw_clipped(buf, slot.x, y, icon, ICON, theme.ink(tone), clip);
+            }
+            StatusKind::Disk => {
+                let y = (BAR_HEIGHT - ICON) / 2;
+                let ink = theme.ink(Tone::Danger);
+                icons::draw_clipped(buf, slot.x, y, Icon::HardDrive, ICON, ink, clip);
             }
         }
     }

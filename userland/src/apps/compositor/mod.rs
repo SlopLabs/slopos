@@ -9,6 +9,7 @@ mod confirm;
 pub mod consent;
 pub mod decorations;
 mod desktop_prefs;
+mod disk_watch;
 pub mod dock;
 mod frame;
 mod gate;
@@ -39,13 +40,14 @@ use slopos_abi::net::{
 };
 use slopos_abi::syscall::{POLLERR, POLLHUP, POLLIN};
 use slopos_chrome_core::clock::WallTime;
+use slopos_chrome_core::disk::DiskState;
 use slopos_chrome_core::menu::{Choice, Ending};
 use slopos_chrome_core::netstate::{
     IfaceKind, IfaceRow, NetIndicatorState, NetPanelModel, indicator_state_for,
 };
 use slopos_chrome_core::pointer::{Overlay, Upload};
 use slopos_chrome_core::positioner;
-use slopos_chrome_core::status::{BAR_HEIGHT, MAX_STATUS_ITEMS};
+use slopos_chrome_core::status::{BAR_HEIGHT, MAX_STATUS_ITEMS, StatusKind};
 use slopos_protocol::server::MAX_CLIENTS;
 use slopos_rt::{Ring, slopfut};
 use std::time::Instant;
@@ -92,6 +94,10 @@ struct WindowManager {
     /// A new base changed the session's programs: the system menu offers the
     /// restart on the next frame.
     restart_offer_due: bool,
+    /// `None` on the login screen, whose bar is covered.
+    disk_watch: Option<disk_watch::DiskWatch>,
+    disk: DiskState,
+    disk_warning_due: bool,
 
     /// `None` on the login screen, or when its socket could not be bound.
     protocol: Option<Box<ProtocolBridge>>,
@@ -138,6 +144,7 @@ impl WindowManager {
             true => None,
             false => ProtocolBridge::new().map(Box::new),
         };
+        let disk_watch = (!gate.greeter()).then(disk_watch::DiskWatch::start);
         let (undone_tx, undone) = std::sync::mpsc::channel();
         let prefs = desktop_prefs::DesktopPrefs::load(gate.greeter());
         let mut gate = gate;
@@ -166,6 +173,9 @@ impl WindowManager {
             behind: false,
             init_says: None,
             restart_offer_due: false,
+            disk_watch,
+            disk: DiskState::Fine,
+            disk_warning_due: false,
             protocol,
             protocol_serial: 0,
             protocol_pointer_focus: 0,
@@ -942,6 +952,17 @@ impl WindowManager {
             wm.refresh_from_kernel();
         }
 
+        let disk = wm
+            .disk_watch
+            .as_ref()
+            .map_or(DiskState::Fine, |watch| watch.state());
+        if disk != wm.disk {
+            wm.disk = disk;
+            wm.disk_warning_due = disk != DiskState::Fine;
+            wm.menu_bar.set_disk_trouble(disk != DiskState::Fine);
+            wm.popover.set_disk(disk);
+        }
+
         let undisturbed =
             !wm.gate.shown() && !wm.behind && !wm.consent.active() && !wm.asking.active();
         if undisturbed
@@ -949,6 +970,13 @@ impl WindowManager {
             && let Some(item) = wm.menu_bar.item_rect(output.width, popover::Panel::System)
         {
             wm.popover.offer_restart(item);
+        }
+        let disk_item = popover::Panel::Status(StatusKind::Disk);
+        if undisturbed
+            && wm.disk_warning_due
+            && let Some(item) = wm.menu_bar.item_rect(output.width, disk_item)
+        {
+            wm.disk_warning_due = !wm.popover.warn_of_disk(item);
         }
         // Before the panel is laid out, so a switch request that timed out
         // this frame reverts in this frame.

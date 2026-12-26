@@ -77,14 +77,14 @@ post-kernel-tests	residentpages	2308
 post-kernel-tests	task	9
 post-userland-tests	commitpages	193853
 post-userland-tests	custody	12
-post-userland-tests	fdslot	867
+post-userland-tests	fdslot	881
 post-userland-tests	kernelmeta	102564
 post-userland-tests	objectrow	257
 post-userland-tests	pages	1977053
 post-userland-tests	pinnedbytes	308
-post-userland-tests	process	270
+post-userland-tests	process	271
 post-userland-tests	residentpages	160371
-post-userland-tests	task	2061
+post-userland-tests	task	2063
 
 # The charge path's cost, as ratios rather than cycle counts. A cycle
 # count here measures the accelerator: the same tree reports ~1500

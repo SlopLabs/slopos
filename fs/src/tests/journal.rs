@@ -220,6 +220,184 @@ fn log_one_operation(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
     fs.commit_log().map_err(|_| "commit")
 }
 
+/// What the superblock on `device` says of damage, and whether its journal
+/// still needs replaying.
+fn damage_marks(device: &MemoryBlockDevice) -> (bool, bool) {
+    use slopos_ext4_core::bytes::{le16, le32};
+    device.with_buffer_mut(|buf| {
+        let sb = &buf[1024..2048];
+        (
+            le16(sb, off::STATE) & crate::ext4::ondisk::EXT4_ERROR_FS != 0,
+            le32(sb, off::FEATURE_INCOMPAT) & RECOVER != 0,
+        )
+    })
+}
+
+/// The next write that marks the volume damaged is a killed requester's, and
+/// never lands.
+static KILL_THE_MARK: AtomicBool = AtomicBool::new(false);
+
+/// A [`ProbeDevice`] the test still reaches while a mount holds it.
+struct SharedProbe(slopos_ostd::KArc<ProbeDevice>);
+
+impl BlockDevice for SharedProbe {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BlockDeviceError> {
+        self.0.read_at(offset, buffer)
+    }
+
+    fn write_at(&self, offset: u64, buffer: &[u8]) -> Result<(), BlockDeviceError> {
+        let marks = offset == 1024
+            && slopos_ext4_core::bytes::le16(buffer, off::STATE)
+                & crate::ext4::ondisk::EXT4_ERROR_FS
+                != 0;
+        if marks && KILL_THE_MARK.swap(false, Ordering::Relaxed) {
+            return Err(BlockDeviceError::Abandoned);
+        }
+        self.0.write_at(offset, buffer)
+    }
+
+    fn capacity(&self) -> u64 {
+        self.0.capacity()
+    }
+
+    fn logical_block_size(&self) -> u32 {
+        self.0.logical_block_size()
+    }
+
+    fn flush(&self) -> Result<(), BlockDeviceError> {
+        self.0.flush()
+    }
+}
+
+/// Mount `device` at [`DAMAGE_MP`], as `mount(2)` does a disk.
+fn mount_damage(
+    device: &slopos_ostd::KArc<ProbeDevice>,
+    read_only: bool,
+) -> crate::vfs::VfsResult<crate::ext4_vfs::Ext4MountInfo> {
+    use crate::vfs::VfsError;
+    use crate::vfs::init::{vfs_ext4_pool_claim, vfs_ext4_pool_release};
+
+    let device = KBox::try_new(SharedProbe(device.clone())).map_err(|_| VfsError::NoSpace)?;
+    let fs = vfs_ext4_pool_claim().ok_or(VfsError::NoSpace)?;
+    let mounted = fs
+        .attach(device, read_only)
+        .and_then(|info| crate::vfs::mount(DAMAGE_MP, fs, 0).map(|_| info));
+    if mounted.is_err() {
+        vfs_ext4_pool_release(fs, false);
+    }
+    mounted
+}
+
+const DAMAGE_MP: &[u8] = b"/tmp/ext4_damage";
+const DAMAGE_FILE: &[u8] = b"/tmp/ext4_damage/new.txt";
+const LOGGED_FILE: &[u8] = b"/tmp/ext4_damage/logged.txt";
+
+/// Damage outlives the mount that found it: the volume is marked, a mark a
+/// killed requester left unwritten is written by whoever comes next, and the
+/// next mount refuses writes while keeping what the journal still held.
+pub fn test_ext4_damage_is_recorded_for_the_next_mount() -> TestResult {
+    use slopos_ostd::KArc;
+
+    use crate::vfs::init::vfs_ext4_unmount_named;
+    use crate::vfs::{vfs_init_builtin_filesystems, vfs_mkdir, vfs_rmdir};
+
+    let Some((image, layout)) = super::ext4_image_laid_out(IMAGE_BLOCKS, LOG_BLOCKS) else {
+        return TestResult::Skipped;
+    };
+    // In the bitmap of an inode no test here makes: only its checksum tells,
+    // and only a create reads it.
+    let at = layout.inode_bitmap as usize * 1024 + 7;
+    let Ok(device) = KArc::try_new(ProbeDevice::new(image)) else {
+        return fail!("out of memory");
+    };
+    if vfs_init_builtin_filesystems().is_err() || vfs_mkdir(DAMAGE_MP).is_err() {
+        return fail!("the fixture could not be set up");
+    }
+    let outcome = damage_found_body(&device, at).and_then(|()| damage_remounted_body(&device));
+    KILL_THE_MARK.store(false, Ordering::Relaxed);
+    let _ = vfs_ext4_unmount_named(DAMAGE_MP);
+    let _ = vfs_rmdir(DAMAGE_MP);
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => fail!("{}", msg),
+    }
+}
+
+#[inline(never)]
+fn damage_found_body(
+    device: &slopos_ostd::KArc<ProbeDevice>,
+    at: usize,
+) -> Result<(), &'static str> {
+    use crate::vfs::init::vfs_ext4_unmount_named;
+    use crate::vfs::{VfsError, vfs_open};
+
+    device.inner.with_buffer_mut(|buf| buf[at] ^= 1);
+    let info = mount_damage(device, false).map_err(|_| "mount")?;
+    if info.read_only {
+        return Err("a volume with nothing recorded mounted read-only");
+    }
+
+    KILL_THE_MARK.store(true, Ordering::Relaxed);
+    if vfs_open(DAMAGE_FILE, true).is_ok() {
+        return Err("a create went through a bitmap that fails its checksum");
+    }
+    if KILL_THE_MARK.load(Ordering::Relaxed) {
+        return Err("no mark was written, so the retry is not tested");
+    }
+    if !matches!(vfs_open(DAMAGE_FILE, true), Err(VfsError::ReadOnly)) {
+        return Err("the damage did not latch the mount");
+    }
+    if !damage_marks(&device.inner).0 {
+        return Err("the damage was not recorded on the volume");
+    }
+    vfs_ext4_unmount_named(DAMAGE_MP).map_err(|_| "unmount")?;
+    if !damage_marks(&device.inner).0 {
+        return Err("the unmount cleared the mark");
+    }
+
+    // Repaired but for the mark, with a synced file only the journal holds.
+    device.inner.with_buffer_mut(|buf| buf[at] ^= 1);
+    with_log(&**device, log_one_operation)
+}
+
+#[inline(never)]
+fn damage_remounted_body(device: &slopos_ostd::KArc<ProbeDevice>) -> Result<(), &'static str> {
+    use crate::vfs::init::vfs_ext4_unmount_named;
+    use crate::vfs::{VfsError, vfs_open, vfs_stat};
+
+    if damage_marks(&device.inner) != (true, true) {
+        return Err("staging the marked volume");
+    }
+    // The second asks for read-only, which a journal still to be replayed
+    // would refuse.
+    for (asked, reason) in [
+        (false, ReadOnlyReason::ErrorsRecorded),
+        (true, ReadOnlyReason::Requested),
+    ] {
+        let info =
+            mount_damage(device, asked).map_err(|_| "a marked volume could not be mounted")?;
+        if info.read_only_reason != Some(reason) {
+            return Err("a marked volume mounted for another reason than its mark");
+        }
+        if !matches!(vfs_open(DAMAGE_FILE, true), Err(VfsError::ReadOnly)) {
+            return Err("a marked volume took a write");
+        }
+        if vfs_stat(LOGGED_FILE).map(|stat| stat.size) != Ok(PAYLOAD.len() as u64) {
+            return Err("a file synced before the damage is missing");
+        }
+        vfs_ext4_unmount_named(DAMAGE_MP).map_err(|_| "unmount")?;
+        if damage_marks(&device.inner) != (true, false) {
+            return Err("the mark is gone, or the journal is still to be replayed");
+        }
+    }
+    Ok(())
+}
+
+slopos_testing::stest!(
+    name = test_ext4_damage_is_recorded_for_the_next_mount,
+    suite = fs
+);
+
 /// A read-only mount of a volume whose journal needs recovery is refused:
 /// it may not replay, and the homes are older than the journal.
 pub fn test_ext4_read_only_mount_needing_recovery_is_refused() -> TestResult {

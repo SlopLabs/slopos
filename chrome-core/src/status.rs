@@ -22,6 +22,8 @@ pub const BAR_HEIGHT: i32 = 24;
 pub enum StatusKind {
     Clock = 0,
     Network = 1,
+    /// Only while the disk refuses writes.
+    Disk = 2,
 }
 
 /// `width` is measured by whoever draws the item; `revision` moves whenever

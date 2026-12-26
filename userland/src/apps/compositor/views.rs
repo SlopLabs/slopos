@@ -8,6 +8,7 @@ use slopos_appkit::{
     PropertyList, Switch, Text, column,
 };
 use slopos_chrome_core::clock::{self, WallTime};
+use slopos_chrome_core::disk::DiskState;
 use slopos_chrome_core::gate::{Gate, LOG_IN, PEOPLE_SHOWN, SWITCH_USER, Target, UNLOCK};
 use slopos_chrome_core::menu::{
     Answer, CLOSE, Choice, Confirm, Ending, Menu, RESTART_NOTICE, TRY_AGAIN,
@@ -286,6 +287,24 @@ pub fn network_panel(model: &NetPanelModel, switch: Option<bool>) -> Node<Toggle
         );
     }
     panel(column(space::SM, parts))
+}
+
+/// Why what a person saves is not kept, and what to do about it.
+pub fn disk_panel<M: Clone + 'static>(disk: DiskState) -> Node<M> {
+    panel(column(
+        space::SM,
+        vec![
+            Text::new(disk.title())
+                .role(TextRole::Heading)
+                .wrap()
+                .into(),
+            Text::new(disk.detail()).wrap().into(),
+            Text::new(DiskState::REPAIR)
+                .tone(Tone::Secondary)
+                .wrap()
+                .into(),
+        ],
+    ))
 }
 
 /// The date under the clock, and what the clock is set in.

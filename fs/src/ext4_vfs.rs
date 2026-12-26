@@ -266,6 +266,8 @@ struct CachedExt4 {
     /// against the disk state the mount stamp then overwrites, and
     /// `ErrorsRemountRo` is a runtime verdict.
     read_only: bool,
+    /// The damage that latched this mount is not marked on the medium yet.
+    record_owed: bool,
     writeback: Writeback,
 }
 
@@ -531,18 +533,27 @@ impl Ext4Mount {
         // one is what `errors=remount-ro` exists to stop.
         let raw = f(&mut fs);
         let result = fs.note_result(raw).map_err(ext4_error_to_vfs);
+        let latches = fs.corruption_seen() && !cached.read_only;
+        if latches || cached.record_owed {
+            // A killed requester's write may not have landed, so the next
+            // operation marks the volume again. A device that refuses it is
+            // not asked twice.
+            cached.record_owed = matches!(
+                fs.record_errors(),
+                Err(Ext4Error::Interrupted | Ext4Error::OutOfMemory)
+            );
+        }
         // Published unconditionally: every mutating entry point rolls its own
         // dirtied blocks and free counts back on failure, so the post-state is
         // the committed one either way.
         let new_superblock = fs.superblock();
         let new_superblock_dirty = fs.superblock_dirty();
-        let corrupted = fs.corruption_seen();
 
         // Deliberately no per-op flush: dirty blocks stay in the persistent
         // cache until eviction, the background flusher, `sync`, or shutdown.
         cached.superblock = new_superblock;
         cached.superblock_dirty = new_superblock_dirty;
-        if corrupted && !cached.read_only {
+        if latches {
             // `errors=remount-ro`. The damage is on the disk rather than in
             // this operation, and writing on into a filesystem known to be
             // damaged turns a repairable image into a lost one, so it is the
@@ -561,7 +572,8 @@ impl Ext4Mount {
             return;
         }
         klog_info!(
-            "ext4: filesystem error — remounting read-only. Repair with e2fsck on the host."
+            "ext4: filesystem error — remounting read-only, and so will every mount until \
+             `e2fsck -fy` repairs the volume"
         );
     }
 
@@ -1256,15 +1268,22 @@ impl Ext4Mount {
         // A log is attachable only on a handle that may write, so the
         // recovery latch is lifted for the attempt and restored if it fails.
         let recoverable = reason == Some(ReadOnlyReason::NeedsRecovery);
-        let writable = reason.is_none() || recoverable;
-        if recoverable {
+        // Replayed too, though it stays read-only: until then what was synced
+        // just before the damage is missing from every read.
+        let damaged =
+            reason == Some(ReadOnlyReason::ErrorsRecorded) && cached.superblock.needs_recovery();
+        let writable = reason.is_none() || recoverable || damaged;
+        if writable {
             cached.read_only = false;
         }
         let mut attach = Ok(None);
         if writable && cached.superblock.has_journal() {
             let _ = self.with_cached_fs(cached, |fs| {
                 attach = fs.attach_journal();
-                Ok(())
+                match (&attach, damaged) {
+                    (Ok(Some(_)), true) => fs.settle_damaged(),
+                    _ => Ok(()),
+                }
             });
         }
         let keep = match attach {
@@ -1281,7 +1300,7 @@ impl Ext4Mount {
                 if recoverable {
                     klog_info!("ext4: the journal is recovered, so the mount is writable again");
                 }
-                None
+                reason.filter(|_| damaged)
             }
             Ok(None) => reason,
             Err(e) => {
@@ -1367,7 +1386,7 @@ fn log_read_only_reason(reason: Option<ReadOnlyReason>) {
              replays nor writes"
         ),
         ReadOnlyReason::ErrorsRecorded => klog_info!(
-            "ext4: mounting read-only — the volume records errors; `e2fsck -fy` clears them"
+            "ext4: MOUNTING READ-ONLY — the volume records damage; `e2fsck -fy` repairs it"
         ),
         // Loud on purpose: the image is safe to read and unsafe to write, and
         // a silently read-only root is the failure mode this line prevents.
@@ -1476,6 +1495,7 @@ impl Ext4Mount {
             cache,
             superblock_dirty: false,
             read_only,
+            record_owed: false,
             writeback: Writeback::default(),
         });
         Ok(())

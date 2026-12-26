@@ -681,6 +681,37 @@ impl<'a> Ext4Fs<'a> {
         self.write_superblock_state(false)
     }
 
+    /// Mark the volume damaged on the medium. Every later mount refuses to
+    /// write to it until a repair clears the mark.
+    ///
+    /// Only the state moves: nothing else this mount holds is trusted now, and
+    /// a superblock that no longer parses is left as it is found.
+    #[inline(never)]
+    pub fn record_errors(&mut self) -> Result<(), Ext4Error> {
+        let mut sb_buf = [0u8; 1024];
+        self.device
+            .read_at(1024, &mut sb_buf)
+            .map_err(Ext4Error::reading)?;
+        let state = Superblock::parse(&sb_buf)?.state | EXT4_ERROR_FS;
+        sb_buf[58..60].copy_from_slice(&state.to_le_bytes());
+        ondisk::SuperblockBookkeeping::stamp_write(&mut sb_buf, time::now_unix_opt());
+        ondisk::seal_superblock(&mut sb_buf);
+        self.device
+            .write_at(1024, &sb_buf)
+            .map_err(Ext4Error::from)?;
+        self.device_barrier()?;
+        self.superblock.state |= EXT4_ERROR_FS;
+        Ok(())
+    }
+
+    /// Put a damaged volume's replayed journal at rest, so it can be mounted
+    /// read-only again. The mark is written back: a replayed superblock may
+    /// be a copy from before it.
+    pub fn settle_damaged(&mut self) -> Result<(), Ext4Error> {
+        self.superblock.state |= EXT4_ERROR_FS;
+        self.mark_clean()
+    }
+
     /// The bookkeeping fields as they stand on the device.
     ///
     /// Read back rather than held; see [`ondisk::SuperblockBookkeeping`].

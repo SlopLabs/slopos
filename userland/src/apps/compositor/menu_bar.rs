@@ -59,6 +59,10 @@ impl MenuBar {
         self.items.set_network(present, state);
     }
 
+    pub fn set_disk_trouble(&mut self, trouble: bool) {
+        self.items.set_disk_trouble(trouble);
+    }
+
     fn layout(&self, screen_width: u32, cursor_x: i32, cursor_y: i32) -> StatusLayout {
         layout_status_items(self.items.specs(), screen_width as i32, cursor_x, cursor_y)
     }

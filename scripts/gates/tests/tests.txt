@@ -1619,6 +1619,7 @@ kernel	slopos_fs::tests::generations::test_the_base_mounts_switch_together
 kernel	slopos_fs::tests::image_read::test_fsperf_image_read_cost
 kernel	slopos_fs::tests::journal::test_ext4_clean_stamp_thaws_before_the_next_write
 kernel	slopos_fs::tests::journal::test_ext4_create_and_link_fail_when_the_lookup_does
+kernel	slopos_fs::tests::journal::test_ext4_damage_is_recorded_for_the_next_mount
 kernel	slopos_fs::tests::journal::test_ext4_failed_read_is_not_damage
 kernel	slopos_fs::tests::journal::test_ext4_freed_blocks_are_kept_as_runs
 kernel	slopos_fs::tests::journal::test_ext4_journal_abort_in_a_compound_keeps_earlier_images

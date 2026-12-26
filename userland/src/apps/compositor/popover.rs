@@ -7,6 +7,7 @@ use slopos_abi::InputEvent;
 use slopos_appkit::Pending;
 use slopos_appkit::traits::Role;
 use slopos_chrome_core::clock::WallTime;
+use slopos_chrome_core::disk::DiskState;
 use slopos_chrome_core::key::Key;
 use slopos_chrome_core::menu::{Choice, Menu, Picked};
 use slopos_chrome_core::netstate::NetPanelModel;
@@ -42,6 +43,7 @@ enum Shows {
     System(Menu),
     Network(NetPanelModel, Option<bool>),
     Clock(Option<i64>),
+    Disk(DiskState),
 }
 
 pub struct Popover {
@@ -65,6 +67,7 @@ pub struct Popover {
     pressed_armed: bool,
     /// The person may move the networking switch unasked, so it is shown.
     switch_offered: bool,
+    disk: DiskState,
     /// What the switch was last asked for, while the kernel has yet to agree.
     pending: Pending<(), bool>,
     pending_since: Option<Instant>,
@@ -86,6 +89,7 @@ impl Popover {
             unasked: false,
             pressed_armed: false,
             switch_offered,
+            disk: DiskState::Fine,
             pending: Pending::new(),
             pending_since: None,
             issued_at: None,
@@ -136,6 +140,22 @@ impl Popover {
             Some(Instant::now() + Duration::from_millis(slopos_priv_core::consent::ARMING_MS));
     }
 
+    pub fn set_disk(&mut self, disk: DiskState) {
+        self.disk = disk;
+    }
+
+    /// Open the disk's panel under `item` unasked, since work is about to be
+    /// lost. `false` while another panel is open.
+    pub fn warn_of_disk(&mut self, item: DamageRect) -> bool {
+        if self.open.is_some() {
+            return false;
+        }
+        self.open(Panel::Status(StatusKind::Disk), item);
+        self.restart_armed_at = None;
+        self.unasked = true;
+        true
+    }
+
     fn open(&mut self, panel: Panel, item: DamageRect) {
         self.anchor = item.into();
         self.open = Some(panel);
@@ -163,6 +183,7 @@ impl Popover {
             Panel::Status(StatusKind::Clock) => {
                 Shows::Clock(sys_core::realtime_secs().map(|secs| secs.div_euclid(60)))
             }
+            Panel::Status(StatusKind::Disk) => Shows::Disk(self.disk),
         })
     }
 
@@ -213,6 +234,11 @@ impl Popover {
                 self.overlay
                     .show_natural(&node, most, place, pointer, None::<(Role, &str)>);
             }
+            Shows::Disk(disk) => {
+                let node = views::disk_panel::<()>(disk);
+                self.overlay
+                    .show_natural(&node, most, place, pointer, None::<(Role, &str)>);
+            }
         }
     }
 
@@ -236,7 +262,7 @@ impl Popover {
                     self.toggle_switch();
                 }
             }
-            Some(Panel::Status(StatusKind::Clock)) => {
+            Some(Panel::Status(StatusKind::Clock | StatusKind::Disk)) => {
                 let _: Vec<()> = self.overlay.click(x, y, pressed);
             }
             None => {}

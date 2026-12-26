@@ -13,6 +13,16 @@
   straight through, whose half-written end no retry can repair.
 - A page fault whose read-around fails reads its own page alone before it
   gives up.
+- **Damage is marked on the volume** (`s_state`'s error bit) as the mount turns
+  read-only, and every later mount refuses writes until `e2fsck -fy` clears
+  it. A mark a killed requester left unwritten is owed to the next operation;
+  a mount that was read-only all along marks nothing.
+- A marked volume's journal is still replayed, or files synced just before the
+  damage would be missing; it stays read-only after.
+- The desktop says so: a red disk in the menu bar and its panel, opened once,
+  from `statfs` of `/` and `/mnt` (`chrome-core/src/disk.rs`). `root=auto` and
+  `root=PARTUUID=` leave a disk that refuses writes at `/mnt` and run from
+  memory, so what is saved then is lost.
 - Pages to bring up: `architecture/filesystem` (the table under "When a disk
   mounts read-only"), `architecture/storage` ("Disks that come and go": a
   pulled stick turns read-only at its first failed write, not at a read).
