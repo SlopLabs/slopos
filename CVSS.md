@@ -3,14 +3,24 @@
 The ledger of open findings. A finding is removed once fixed, and an ID is
 never issued twice.
 
-The highest ID issued so far is **SLOPOS-2026-0087**. The next finding is
-`SLOPOS-2026-0088`.
+The highest ID issued so far is **SLOPOS-2026-0088**. The next finding is
+`SLOPOS-2026-0089`.
 
 ## Open findings
 
-Every finding below is under the bar (confidence < 80) and carries no CVSS
-vector; each is kept because an attacker reaches its trigger. "Raised by"
-names the evidence that would lift it.
+A finding with no CVSS vector is under the bar (confidence < 80) and is kept
+because an attacker reaches its trigger. "Raised by" names the evidence that
+would lift it.
+
+### SLOPOS-2026-0088
+- Title: Any program writes into the shared page of a file it may only read, through a ring's registered buffer
+- Status: `open`
+- Confidence: 85 — evidence 40 (every step is direct code), exploitability 30 (no capability, no race, one program), reproducibility 15 (a complete sequence, not run).
+- CVSS: `CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:H/A:H` — **7.1 HIGH**
+- Impact: a program changes what every process maps of a file and what `read(2)` answers for it, whoever owns the file, a sealed image's included: the code of a library another person's program maps (the toolchain's under `/opt`), the contents of a settings file a service reads. The file on the disk does not change, and the change lasts while the page stays in memory. Not init or privd by way of `libc.so`: they are static, and `exec` copies a program and its interpreter past the page set.
+- Evidence: `mm/src/pinned_user_buffer.rs:80-120` (`pin` asks only that the leaf is present and a user's, neither writable nor free of the copy-on-write mark); `fs/src/filemap.rs:1202-1212` (a page set's frame is claimed as `AnonymousMeta`, so `alias_user_paddr` takes it, against the module's own "only anonymous"); `mm/src/demand.rs:383-396` (a private mapping's read maps the set's frame itself); `ring/src/net_glue.rs:600-633` (`recvmsg_fixed` writes the socket's bytes through the pin); `core/src/syscall/ring_handlers.rs:19-82` (`cap(NoneSelf)` and `cap(NoneFd)`).
+- Repro: as uid 1000, `mmap` a page of a file root owns and others may read, `PROT_READ`, `MAP_PRIVATE`, and read it; `ring_setup`, then `RING_REGISTER_BUFFERS` with that page; send bytes into a socket pair and submit `OP_RECVMSG` with `SLOPRING_SQE_FIXED_BUFFER`; another process reads them with `read(2)` and in its own mapping.
+- Remediation: under the address space's lock a pin takes only a present leaf that is writable, carries no copy-on-write mark and lies in no shared file mapping; a provided buffer's pin alike.
 
 ### SLOPOS-2026-0058
 - Title: Without RDRAND the CSPRNG is keyed from four TSC reads and never takes entropy again
