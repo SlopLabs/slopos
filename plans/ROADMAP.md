@@ -44,7 +44,7 @@ Daily use loses a day's work to any of these.
 | Work | Size | Why |
 |------|------|-----|
 | A damaged root repairs itself at startup | M | The disk is marked, and only `e2fsck` from the installer's rescue shell clears it. What `e2fsck -p` holds safe is mended before the root is mounted, what it does not is asked about |
-| Clean mapped file pages are reclaimed | L | *(KI)* A large link dies on a refused fault |
+| Clean mapped file pages are reclaimed (`memory-reclaim.md`, phases 1 and 2) | L | *(KI)* A large link dies on a refused fault, and the file map loses writes. *(CVSS 0088)*, the plan's first row, comes before all of this |
 | A missing input is a skip, not `ok` | S | `ci-suite` has no toolchain image and its rungs report `ok` with a reason, so self-hosting broke for six weeks unseen |
 | A gate for what SlopOS's own tools lack | S | A script the guest's build runs may name only programs and options the base or the toolchain has. Seconds, and it would have caught `sort -z` and `od` |
 | One recipe for the long checks, run by hand | S | `test-selfhost`, `test-install`, `test-installer`, a release kernel's boot: on the owner's machine, before a milestone ends and after a change to the toolchain, slibc or the build |
@@ -175,6 +175,7 @@ it leaves out serve programs, and go first.
 | Wayland served by the compositor beside its own protocol | XL | GTK, Qt, browsers |
 | Font shaping, fallback, emoji, input methods | XL | Most of the world's languages |
 | The machine's tables grow with its memory | M | Before the browser, which alone can want hundreds: pipes, sockets and memfds stop at 1024 and open files at 16384, on 2 GiB as on 64. The memory they take should be the bound, with a share for each person |
+| Files fill the memory that is free (`memory-reclaim.md`, phases 3 to 6) | L | A cache stopped at a quarter of memory reads the disk again and again, a written page cannot be given back, and no mapping spans more than 256 MiB |
 | A browser: Ladybird or Servo first | XL | Ladybird asks for POSIX, Unix sockets and Qt or a front end of our own |
 | The GPU: memory, submission, Mesa | XL | From Alder Lake-P Intel's stack needs its GuC firmware |
 | Notifications, drag and drop, rich clipboard, file picker, workspaces, fullscreen | L | One protocol version, after the range in 3 |

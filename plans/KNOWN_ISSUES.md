@@ -20,6 +20,41 @@ Fix: advance the epoch under the buddy lock, in the hold that rotates.
 
 ---
 
+## The file map loses track of a page or a file in six places
+
+**Status**: Open
+**Severity**: High (a write lost or another file's bytes read; all but the
+last need a race, an unlinked file still mapped, or no memory)
+**Component**: `fs/src/filemap.rs`, `fs/src/vfs_file_ops.rs`,
+`fs/src/vfs/orphan.rs`, `fs/src/fileio/fdops.rs`
+
+Found by reading, none reproduced. `memory-reclaim.md` fixes them in its first
+phase, because reclaim turns each from rare to routine.
+
+- **A write between a look and a read is hidden.** `write_chunk` asks
+  `coverage_at` with no stripe held. A fault that reads the page in between
+  installs the old bytes; the write then reaches the filesystem alone, and
+  every reader sees the old ones.
+- **A writeback job names frames it does not hold.** `take_job_slot` copies
+  addresses, and `flush_all` waits for the stripe after that. A set that is
+  parked and evicted meanwhile gives its frames away, and the job writes what
+  they hold now into the file.
+- **A deleted file's pages answer for the next file.** A file unlinked while
+  open, then mapped through its descriptor, leaves an idle set under its inode
+  number when it is unmapped and closed. The file that gets the number next
+  reads those pages wherever its own writes have not dropped the set.
+- **`fsync` and `msync` report success with nothing written** when the copy of
+  the set's index finds no memory: `take_job_slot` answers "no job" for both.
+- **A truncate runs beside an `mmap` and a writeback**, `O_TRUNC` alike. It
+  takes no stripe. An `mmap` after `forget_inode` builds a new set from the
+  old bytes, and a writeback that read the size first makes the file longer
+  again.
+- **A truncate loses stores it was not asked to discard.** It forgets the set
+  without writing it, so what a mapping or a `write(2)` left only there is
+  gone, below the new end too, and when the file grows.
+
+---
+
 ## An install from the live ISO at 512 MiB aborts writing the slots
 
 **Status**: Open
@@ -105,7 +140,8 @@ the file map's per-process share — an eighth of usable memory — bounds what 
 process may map. The debug tests kernel's link exceeds 4 GiB's share:
 `pinnedbytes` peaks at exactly the cap, and `rust-lld` takes a refused
 file-page fault and dies. The self-hosting checks and `just boot` run at 6G for
-that reason. Reclaiming clean mapped pages under pressure lifts the bound. The
+that reason. Reclaiming clean mapped pages under pressure lifts the bound
+(`memory-reclaim.md`). The
 filesystem it was writing also went read-only when this was found; a memory
 shortage, a kill and a failed read no longer do that, but the link has not been
 run at 4G since.
