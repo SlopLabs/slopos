@@ -4,7 +4,7 @@ use slopos_testing::{assert_eq_test, assert_test, fail, pass};
 use crate::tests::net_scope::NetTestScope;
 use crate::tests::tcp_common::{LOCAL_IP, REMOTE_IP};
 use crate::types::{Ipv4Addr, NetError, Port};
-use crate::udp::demux;
+use crate::udp::{UDP_ENTRIES_PER_BUCKET, demux};
 
 fn reset() {
     demux::clear();
@@ -173,15 +173,15 @@ pub fn test_udp_demux_clear() -> TestResult {
 }
 
 pub fn test_udp_demux_overflow() -> TestResult {
-    // The live stack registers into this table too; the scope makes eight all.
+    // The live stack registers into this table too; the scope leaves it empty.
     let _scope = match NetTestScope::enter() {
         Ok(s) => s,
         Err(e) => return fail!("net scope: {:?}", e),
     };
     reset();
 
-    // A shared port hashes every registration into one bucket, which holds 8 entries.
-    for idx in 0..8u32 {
+    // A shared port hashes every registration into one bucket.
+    for idx in 0..UDP_ENTRIES_PER_BUCKET as u32 {
         let ip = Ipv4Addr([10, 0, idx as u8, 1]);
         let rc = demux::register(ip, Port(5555), idx, false);
         if rc.is_err() {
@@ -189,7 +189,7 @@ pub fn test_udp_demux_overflow() -> TestResult {
         }
     }
 
-    let overflow = demux::register(Ipv4Addr([10, 0, 8, 1]), Port(5555), 999, false);
+    let overflow = demux::register(Ipv4Addr([10, 1, 0, 1]), Port(5555), 999, false);
     assert_eq_test!(
         overflow,
         Err(NetError::NoBufferSpace),

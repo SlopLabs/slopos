@@ -8,9 +8,13 @@ pub const UDP_HEADER_LEN: usize = 8;
 use super::types::{DevIndex, Ipv4Addr, MacAddr, NetError, Port};
 
 /// Number of hash buckets. Must be a power of two.
-const UDP_DEMUX_BUCKETS: usize = 16;
+const UDP_DEMUX_BUCKETS: usize = 64;
 
-const UDP_ENTRIES_PER_BUCKET: usize = 8;
+/// A bind is refused once its port's bucket is full, so the buckets hold twice
+/// what there are sockets to fill them.
+pub(crate) const UDP_ENTRIES_PER_BUCKET: usize = 32;
+const _: () =
+    assert!(UDP_DEMUX_BUCKETS * UDP_ENTRIES_PER_BUCKET >= 2 * slopos_abi::net::MAX_SOCKET_SLOTS);
 
 #[inline]
 fn udp_demux_hash(port: Port) -> usize {
