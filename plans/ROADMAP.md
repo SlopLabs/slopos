@@ -90,7 +90,6 @@ the browser. A coding agent runs on another machine, over `ssh` or through
 | Work | Size | Why |
 |------|------|-----|
 | `chmod chown df du id awk dd sync lsblk`, xz, zstd | S | Absent from the base and the toolchain |
-| ssh-agent, scp, sftp | S | The recipe ships `ssh` and `ssh-keygen` |
 | Time from the network, time zones | M | No NTP, the RTC is never written, libc knows UTC alone |
 | The resolver in the C library *(LI 2)*, retry over TCP | M | `/etc/hosts` is ignored, a truncated answer fails |
 | Path-MTU: ICMP "fragmentation needed" lowers the segment size | S | Don't Fragment is set and the answer dropped |
