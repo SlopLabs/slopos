@@ -31,7 +31,6 @@ machine (an eighth of usable memory, `PinnedBytes`). A `rustc` maps up to
   full share and for an empty allocator alike. An anonymous page would have
   reached reclaim and the OOM killer.
 - **There is no reserve**, and no thread that works ahead.
-- **Pages are lost track of already**, in six places (`KNOWN_ISSUES.md`).
 
 ## What the best systems do
 
@@ -98,8 +97,8 @@ the free step does not change.
 ### Rules
 
 1. **Whoever uses a set's page holds a reference on its frame**, taken under
-   `FILEMAP`: a fault, a neighbour it maps, a writeback job. Today they carry
-   bare addresses, which is safe only while no set in use loses a page.
+   `FILEMAP`: a fault, a neighbour it maps. Today they carry bare addresses, which
+   is safe only while no set in use loses a page.
 2. **Quiet ends with every lookup, and so does the page's place in its batch.**
    A page found, mapped, trimmed and quiet again waits for the epoch of its new
    batch. The old one, already answered, says nothing about the second mapping.
@@ -201,17 +200,14 @@ Each lands alone and leaves the tree better. Sizes as in the roadmap.
 
 ### 1. Keep track of every page (L)
 
-No reclaim yet. Every row is a hole, a lost write or a death today, and
-reclaim would make each routine.
+No reclaim yet. Every row is a hole or a death today, and reclaim would make
+each routine.
 
 | What | Change |
 |---|---|
-| Leaves and jobs | Rule 1. A writeback job is taken under the stripe, in fixed batches from a buffer made at boot. "Nothing to write" and "no memory" are different answers |
-| `write(2)` | One function holds the stripe over the look, the filesystem's write and the copy into the pages present, for as many bytes as the filesystem took. A file mapped only read-only stays clean. A write past the end first zeroes the old last page's tail, which a mapping may have written |
-| Truncate, `O_TRUNC` | One hold of the stripe over all of it. Growing forgets nothing and zeroes the old last page's tail. Shrinking writes back what the new size keeps and stops if that fails, changes the size, and only then forgets the set. A live mapping keeps the pages it has, as today, and one it lacks is now read from the file as it is, or refused past the end. So no leaf has to be found and removed |
-| Unlink, rename over | The filesystem is told what the caller expects to remove, an inode or nothing, and checks that and the last link under the lock that removes it. If it is another, nothing has changed, the set neither, and the caller starts again. A set in use holds its inode once through `vfs::orphan`, so its pages can still be read; an idle set holds nothing. `mmap` keeps the open file itself, not its number, until that hold stands. An idle set used again takes it again, and a `fork` takes it when it copies the parent's map, not later. When the last mapping of an unlinked file goes, its set is written back if a descriptor still holds the inode, then dropped, never parked. The filesystem drops any set still under an inode's number under the lock that frees it, before the number can be given again: the mount's lock and then `FILEMAP`, which the header of `filemap.rs` has the other way round |
-| A thread for released sets | Written back, holds given up. Today that is ext4's flusher, which a boot without a writable ext4 does not have. An unmount waits for it and fails if a write does; a lazily unmounted filesystem ends only after it |
-| Seal | Refused while a writable mapping lives, as today; otherwise writes the set back and seals under one hold of the stripe, by every path to a seal |
+| Leaves | Rule 1, for a fault and the neighbours it maps |
+| Unlink, rename over | The filesystem is told what the caller expects to remove, an inode or nothing, and checks that and the last link under the lock that removes it. If it is another, nothing has changed, the set neither, and the caller starts again. A `fork` takes a set's hold on its inode when it copies the parent's map, not later |
+| A thread for released sets | Written back, holds given up. Today that is ext4's flusher, or whoever unmounts, reaps or syncs next, since a boot without a writable ext4 has no flusher. An unmount fails if a write does |
 | Errors | A frame shortage stays one from ext4 and from the page tables to the fault, where it reaches reclaim and the killer. A full share does not: killing somebody would not empty it. It stays an error of that process |
 | Futex | `futex_wait` and `futex_requeue` read their word under a bucket's lock, where an absent page is `EFAULT`: drop the lock, bring it in, look again, a bounded number of times. Audit every other `FileIo::Refuse` |
 | Epochs | A frame freed while an epoch closes leaves the quarantine early (`KNOWN_ISSUES.md`), and a request made while one closes is lost |

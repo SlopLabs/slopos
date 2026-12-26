@@ -47,8 +47,10 @@ use crate::vfs::traits::{FileSystem, InodeId, same_filesystem};
 ///
 /// Above the system-wide open-vnode limit, so exhausting this needs more open
 /// *inodes* than there are open vnodes, which cannot happen through the
-/// descriptor path alone.
-const MAX_TRACKED: usize = crate::vfs_file_ops::MAX_OPEN_VNODES + 1024;
+/// descriptor path alone. A mapped file whose descriptor is closed holds its
+/// inode too.
+const MAX_TRACKED: usize =
+    crate::vfs_file_ops::MAX_OPEN_VNODES + crate::filemap::MAX_MAPPED_INODES + 1024;
 
 /// Every open and close looks its inode up with interrupts off, so a lookup
 /// reads one bucket, not every open file of the machine.
@@ -424,6 +426,9 @@ fn take_releasable(fs: &'static dyn FileSystem) -> Option<InodeId> {
 pub fn drain_releasable(fs: &'static dyn FileSystem) -> usize {
     let mut freed = 0usize;
     while let Some(inode) = take_releasable(fs) {
+        // Before the free, which is when the number can be given again: a set
+        // still keyed by it would answer for the next file.
+        crate::filemap::forget_inode(fs, inode);
         if fs.release_detached(inode).is_ok() {
             freed += 1;
         }

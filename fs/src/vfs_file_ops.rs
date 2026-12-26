@@ -408,50 +408,6 @@ pub(crate) fn read_chunk(
     }
 }
 
-/// One chunk of a `write(2)`. A range the page set covers is written into the
-/// set, which is the authority for it; a chunk starting below the set is cut
-/// at the boundary, or the bytes past it would be invisible to every mapper
-/// and then overwritten by the set's own writeback.
-///
-/// A write reaching past the end of the file goes to *both*: the set cannot
-/// lengthen a file, and writeback is clamped to the length. Both copies then
-/// hold the same bytes, so the later writeback is idempotent.
-pub(crate) fn write_chunk(
-    fs: &'static dyn FileSystem,
-    inode: InodeId,
-    offset: u64,
-    buf: &[u8],
-) -> crate::vfs::VfsResult<usize> {
-    match crate::filemap::coverage_at(fs, inode, offset) {
-        crate::filemap::Coverage::Above(boundary) => {
-            let want = clip(buf.len(), boundary - offset);
-            return crate::filemap::around_uncovered_write(inode, || {
-                fs.write(inode, offset, &buf[..want])
-            });
-        }
-        crate::filemap::Coverage::Absent => {
-            return crate::filemap::around_uncovered_write(inode, || fs.write(inode, offset, buf));
-        }
-        crate::filemap::Coverage::Here => {}
-    }
-    let size = fs.stat(inode)?.size;
-    let written = match crate::filemap::write_through(fs, inode, offset, buf) {
-        crate::filemap::WriteThrough::Served(n) => n,
-        crate::filemap::WriteThrough::Interrupted => {
-            return Err(crate::vfs::VfsError::Interrupted);
-        }
-        crate::filemap::WriteThrough::Refused(e) => return Err(e),
-        crate::filemap::WriteThrough::NotCovered => return fs.write(inode, offset, buf),
-    };
-    let end = offset + written as u64;
-    if end > size {
-        let tail_start = offset.max(size);
-        let from = usize::try_from(tail_start - offset).unwrap_or(written);
-        fs.write(inode, tail_start, &buf[from..written])?;
-    }
-    Ok(written)
-}
-
 /// `len` clipped to `limit`, saturating a `u64` that does not fit a `usize`.
 #[inline]
 fn clip(len: usize, limit: u64) -> usize {
@@ -559,9 +515,9 @@ impl FileOps for VfsFileOps {
                     };
                 }
             };
-            // A short chunk is a coverage boundary, not a full device: the
-            // loop continues from there and stops only when nothing moves.
-            match write_chunk(fs, inode, offset + total as u64, &staging[..n]) {
+            // A short write is no full device yet: the loop goes on from
+            // there and stops only when nothing moves.
+            match crate::filemap::write_file(fs, inode, offset + total as u64, &staging[..n]) {
                 Ok(0) => break,
                 Ok(w) => total += w,
                 Err(e) => {

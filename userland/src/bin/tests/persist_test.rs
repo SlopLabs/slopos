@@ -1,6 +1,6 @@
 use slopos_userland as _;
 
-use slopos_abi::fs::{O_RDONLY, O_RDWR};
+use slopos_abi::fs::{MNT_DETACH, O_RDONLY, O_RDWR};
 use slopos_abi::syscall::posix::{MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
 use slopos_abi::syscall::{BOOT_FLAG_ROOT_PERSISTENT, MS_SYNC, UserSysInfo};
 use slopos_userland::syscall::fs as fs_syscall;
@@ -8,6 +8,10 @@ use slopos_userland::syscall::memory;
 use std::ffi::c_char;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Where a durable write goes. `/var` on the disk root, which is where a
 /// persistent thing belongs; `/mnt` when `/` is RAM and the disk is the
@@ -753,6 +757,231 @@ fn truncate_under_a_mapping_stays_truncated() -> bool {
     true
 }
 
+const PAGE: usize = 4096;
+
+/// A mapping of a scratch file, both gone with it.
+struct Mapped {
+    path: String,
+    file: Option<File>,
+    base: u64,
+    len: usize,
+}
+
+impl Mapped {
+    fn new(tag: &str, body: &[u8], pages: usize, prot: u64) -> Option<Mapped> {
+        let path = unique_probe_path(tag);
+        fs::write(&path, body).ok()?;
+        let file = File::options().read(true).write(true).open(&path).ok()?;
+        let len = pages * PAGE;
+        let base = map_file(&file, len, prot)?;
+        Some(Mapped {
+            path,
+            file: Some(file),
+            base,
+            len,
+        })
+    }
+
+    fn unmap(&mut self) {
+        if self.base != 0 {
+            let _ = memory::munmap(self.base, self.len as u64);
+            self.base = 0;
+        }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        self.unmap();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn map_file(file: &File, len: usize, prot: u64) -> Option<u64> {
+    let base = memory::mmap(0, len as u64, prot, MAP_SHARED, file.as_raw_fd() as i64, 0);
+    (base != 0 && base as i64 > 0).then_some(base)
+}
+
+/// What a mapping stored stays through a change of the file's length that
+/// keeps it, whichever way the length goes.
+fn a_truncate_keeps_the_stores_it_does_not_cut() -> bool {
+    let keeps = |tag, pages: u64| {
+        let mut map = Mapped::new(tag, &[b'o'; 2 * PAGE], 2, PROT_READ | PROT_WRITE)?;
+        store_through(map.base, b"STORED");
+        map.file.as_ref()?.set_len(pages * PAGE as u64).ok()?;
+        if pages > 2 {
+            // Growing cuts nothing off: the mapping still writes the file.
+            store_through(map.base + PAGE as u64, b"LATER");
+        }
+        map.unmap();
+        let now = fs::read(&map.path).ok()?;
+        let later = pages <= 2 || now.get(PAGE..PAGE + 5) == Some(b"LATER");
+        Some(now.len() == pages as usize * PAGE && now.starts_with(b"STORED") && later)
+    };
+    let kept = (keeps("mmap-grow", 3), keeps("mmap-shrink", 1));
+    if kept != (Some(true), Some(true)) {
+        println!("MMAP: stores kept over (a longer, a shorter) length: {kept:?}");
+        return false;
+    }
+    true
+}
+
+/// A file with no name and no descriptor left is still its mapping's: a page
+/// nobody had touched can be read, and the number is nobody else's meanwhile.
+fn a_mapping_keeps_an_unlinked_file() -> bool {
+    let mut body = vec![b'1'; 40 * PAGE];
+    body[39 * PAGE..].fill(b'2');
+    let Some(mut map) = Mapped::new("mmap-unlinked", &body, 40, PROT_READ) else {
+        return false;
+    };
+    let first = read_mapping(map.base, 1);
+    let removed = fs::remove_file(&map.path);
+    map.file = None;
+    let other = unique_probe_path("mmap-unlinked-next");
+    let taken = fs::write(&other, vec![b'X'; 40 * PAGE]);
+    let last = read_mapping(map.base + 39 * PAGE as u64, PAGE);
+    let _ = fs::remove_file(&other);
+    let ok = removed.is_ok() && taken.is_ok() && first == [b'1'] && last == body[39 * PAGE..];
+    if !ok {
+        println!("MMAP: an unlinked file's mapping lost its bytes");
+    }
+    ok
+}
+
+/// The pages of a deleted file, mapped after its name was gone, are not what
+/// the file that gets its inode number holds.
+fn a_deleted_files_pages_answer_for_no_other() -> bool {
+    for _ in 0..8 {
+        let path = unique_probe_path("mmap-deleted");
+        let made = fs::write(&path, [b'D'; PAGE]).and_then(|()| File::open(&path));
+        let Ok(file) = made else { return false };
+        let _ = fs::remove_file(&path);
+        let Some(base) = map_file(&file, PAGE, PROT_READ) else {
+            return false;
+        };
+        let _ = read_mapping(base, 1);
+        let _ = memory::munmap(base, PAGE as u64);
+        drop(file);
+        // The free is the flusher's; the next file takes the lowest number.
+        let _ = fs_syscall::sync();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let next = unique_probe_path("mmap-next");
+        let sparse = File::create(&next).and_then(|f| f.write_at(b"x", PAGE as u64));
+        let now = fs::read(&next).unwrap_or_default();
+        let _ = fs::remove_file(&next);
+        if sparse.is_err() || now.len() != PAGE + 1 {
+            return false;
+        }
+        if now[..PAGE].iter().any(|&b| b != 0) {
+            println!("MMAP: a new file's hole read as a deleted file's bytes");
+            return false;
+        }
+    }
+    true
+}
+
+/// What a mapping stores past the end of its file is no part of it, also once
+/// a write has made the file longer.
+fn a_store_past_the_end_stays_out_of_the_file() -> bool {
+    let Some(map) = Mapped::new("mmap-tail", b"short", 1, PROT_READ | PROT_WRITE) else {
+        return false;
+    };
+    store_through(map.base + 20, b"BEYOND");
+    let grown = map.file.as_ref().map(|f| f.write_at(b"end", 100));
+    let now = fs::read(&map.path).unwrap_or_default();
+    let ok = matches!(grown, Some(Ok(3)))
+        && now.len() == 103
+        && now.starts_with(b"short")
+        && now[5..100].iter().all(|&b| b == 0);
+    if !ok {
+        println!("MMAP: a store past the end came into the file with a later write");
+    }
+    ok
+}
+
+/// A `write(2)` that has returned is what everyone reads, though another
+/// thread faulted the page in while it ran.
+fn a_write_is_not_hidden_by_a_fault_beside_it() -> bool {
+    let path = unique_probe_path("mmap-race");
+    let made = fs::write(&path, [0u8; PAGE])
+        .and_then(|()| File::options().read(true).write(true).open(&path));
+    let Ok(file) = made else { return false };
+    let stop = AtomicBool::new(false);
+    let lost = std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Some(base) = map_file(&file, PAGE, PROT_READ) {
+                        let _ = read_mapping(base, 1);
+                        let _ = memory::munmap(base, PAGE as u64);
+                    }
+                }
+            });
+        }
+        let until = Instant::now() + Duration::from_millis(150);
+        let mut lost = None;
+        for n in 1u64.. {
+            let mut seen = [0u8; 8];
+            let wrote = file.write_at(&n.to_le_bytes(), 0);
+            let read = file.read_at(&mut seen, 0);
+            if wrote.is_err() || read.is_err() || u64::from_le_bytes(seen) != n {
+                lost = Some(n);
+            }
+            if lost.is_some() || Instant::now() > until {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        lost
+    });
+    let _ = fs::remove_file(&path);
+    if let Some(n) = lost {
+        println!("MMAP: write {n} was hidden by a page read before it");
+    }
+    lost.is_none()
+}
+
+/// A file mapped through a descriptor that outlived its mount answers nothing
+/// for the filesystem mounted next.
+fn a_gone_mounts_pages_answer_for_no_other() -> bool {
+    let dir = unique_probe_path("mmap-mount");
+    let file = format!("{dir}/file");
+    let target = format!("{dir}\0");
+    let mounted = || fs_syscall::mount(b"", dir.as_bytes(), b"ramfs", 0).is_ok();
+    let unmounted = || fs_syscall::umount2(target.as_ptr() as *const c_char, MNT_DETACH).is_ok();
+    if fs::create_dir(&dir).is_err() || !mounted() {
+        println!("MMAP: could not mount a scratch filesystem");
+        return false;
+    }
+    let old = fs::write(&file, [b'O'; PAGE]).and_then(|()| File::open(&file));
+    let mut ok = unmounted();
+    if let Ok(old) = old {
+        if let Some(base) = map_file(&old, PAGE, PROT_READ) {
+            ok &= read_mapping(base, 1) == [b'O'];
+            let _ = memory::munmap(base, PAGE as u64);
+        } else {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    if !ok || !mounted() {
+        println!("MMAP: could not map a file of a mount that is gone");
+        let _ = fs::remove_dir(&dir);
+        return false;
+    }
+    let made = File::create(&file).and_then(|f| f.write_at(b"x", PAGE as u64));
+    let now = fs::read(&file).unwrap_or_default();
+    let _ = unmounted();
+    let _ = fs::remove_dir(&dir);
+    let clean = made.is_ok() && now.len() == PAGE + 1 && now[..PAGE].iter().all(|&b| b == 0);
+    if !clean {
+        println!("MMAP: a new mount's file read as one of the mount before it");
+    }
+    clean
+}
+
 fn read_mapping(base: u64, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
@@ -862,6 +1091,30 @@ fn main() {
         (
             "truncate_under_a_mapping_stays_truncated",
             truncate_under_a_mapping_stays_truncated,
+        ),
+        (
+            "a_truncate_keeps_the_stores_it_does_not_cut",
+            a_truncate_keeps_the_stores_it_does_not_cut,
+        ),
+        (
+            "a_mapping_keeps_an_unlinked_file",
+            a_mapping_keeps_an_unlinked_file,
+        ),
+        (
+            "a_deleted_files_pages_answer_for_no_other",
+            a_deleted_files_pages_answer_for_no_other,
+        ),
+        (
+            "a_store_past_the_end_stays_out_of_the_file",
+            a_store_past_the_end_stays_out_of_the_file,
+        ),
+        (
+            "a_write_is_not_hidden_by_a_fault_beside_it",
+            a_write_is_not_hidden_by_a_fault_beside_it,
+        ),
+        (
+            "a_gone_mounts_pages_answer_for_no_other",
+            a_gone_mounts_pages_answer_for_no_other,
         ),
     ]);
 }

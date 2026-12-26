@@ -5,9 +5,10 @@
 //! frame, so the block cache stays the single device-facing cache, at the cost
 //! of one 4 KiB copy per mapped page: a fault reads through
 //! [`FileSystem::read_pages`] straight into the frames it publishes. `read(2)`
-//! and `write(2)` are routed through the set for the ranges it covers
-//! ([`read_through`], [`write_through`]), and writeback goes out through
-//! [`FileSystem::write`].
+//! is served from the set for the pages it holds ([`read_through`]), `write(2)`
+//! goes to the filesystem and to those pages both ([`write_file`]), so only a
+//! mapping's stores are ever in a set alone, and their writeback goes out
+//! through [`FileSystem::write`].
 //!
 //! A mapping reserves an *extent* ([`reserve_range`]) and populates nothing;
 //! frames arrive from [`fault_page_in_set`], which runs on the faulting task's
@@ -37,17 +38,21 @@
 //! only served `MAP_PRIVATE` copies holds what the filesystem holds, so its
 //! writeback is skipped.
 //!
-//! When an inode's name is removed the VFS flushes its set and unkeys it
-//! ([`detach_inode`]) *before* the removal: ext4 inode numbers carry no
-//! generation, so unkeying at the one moment the number can be reused is what
-//! stops a reallocated inode resolving to the previous file's pages. A live
-//! mapping keeps the frames it has, its stores stop being written back, and a
-//! fault on a page it never populated is refused.
+//! ext4 inode numbers carry no generation, so a set is unkeyed before its
+//! number can be given again ([`forget_inode`]). A mapped set holds its inode
+//! through [`crate::vfs::orphan`], as a descriptor does, so removing the last
+//! name of a mapped file frees nothing: its pages can still be read and its
+//! stores written. The hold goes once the last mapping has gone and its
+//! writeback is out.
+//!
+//! A truncate that shrinks a mapped file unkeys the set too ([`resize`]). Its
+//! mappings keep the frames they have, their stores stop being written back,
+//! and a fault on a page they never populated is refused.
 //!
 //! Lock order: a [`FILEMAP_IO`] stripe (sleeping, held across the filesystem
-//! calls for one inode; never two at once) →
-//! [`FILEMAP`] (spinning; a bounded scan, one index rebuild or one page copy) →
-//! the mount's `EXT4_POOL_<n>` lock. Exactly one page is populated per
+//! calls for one inode; never two at once), then either [`FILEMAP`] (spinning;
+//! a bounded scan, one index rebuild or one page copy) or the mount's
+//! `EXT4_POOL_<n>` lock, neither under the other. Exactly one page is populated per
 //! [`FILEMAP`] acquisition and the read that fills it runs with [`FILEMAP`]
 //! dropped. [`release`] is reached from process teardown under a preempt
 //! guard, so it queues and [`drain_pending`] completes the work.
@@ -73,8 +78,9 @@ use slopos_ostd::process::quota::{ChargeSlot, try_charge};
 use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, Mutex, SpinLock, WaitAbort, WaitQueue};
 use slopos_ostd::{KVec, klog_info, lock_class};
 
+use crate::vfs::orphan::{self, OpenRefError};
 use crate::vfs::traits::same_filesystem;
-use crate::vfs::{FileSystem, InodeId};
+use crate::vfs::{FileSystem, InodeId, VfsError, VfsResult};
 
 const PAGE_SIZE: u64 = 4096;
 const PAGE_SIZE_USIZE: usize = 4096;
@@ -196,6 +202,16 @@ impl FileMapError {
     }
 }
 
+impl From<FileMapError> for VfsError {
+    fn from(e: FileMapError) -> Self {
+        match e {
+            FileMapError::Interrupted => VfsError::Interrupted,
+            FileMapError::WriteRefused => VfsError::PermissionDenied,
+            _ => VfsError::IoError,
+        }
+    }
+}
+
 /// One inode's pages. A free slot has `fs == None`.
 struct PageSet {
     fs: Option<&'static dyn FileSystem>,
@@ -212,9 +228,12 @@ struct PageSet {
     /// fault holds until its caller has installed the PTE or given up.
     refs: u32,
     generation: u32,
-    /// A shared mapping or a `write(2)` reached this set, so its pages may
-    /// differ from the filesystem's.
+    /// A writable shared mapping reached this set, so its pages may differ
+    /// from the filesystem's.
     dirtyable: bool,
+    /// The set holds its inode in [`crate::vfs::orphan`]: from the first
+    /// mapping's reservation to the end of the last one's writeback.
+    held: bool,
     /// The last reference went; writeback and the frame frees are owed.
     pending_release: bool,
     /// `msync(MS_ASYNC)`: writeback is owed, the set stays.
@@ -395,6 +414,54 @@ fn find_set(sets: &[PageSet], fs: &'static dyn FileSystem, inode: InodeId) -> Op
     sets[slot].holds(fs, inode).then_some(slot)
 }
 
+/// A keyed set as [`FILEMAP`] was seen to hold it, for work that lets that
+/// lock go: the slot, and what tells the set from the slot's next one.
+#[derive(Clone, Copy)]
+struct SetName {
+    slot: usize,
+    generation: u32,
+    fs: &'static dyn FileSystem,
+    inode: InodeId,
+}
+
+impl SetName {
+    fn of(sets: &[PageSet], slot: usize) -> Option<SetName> {
+        let entry = sets.get(slot)?;
+        Some(SetName {
+            slot,
+            generation: entry.generation,
+            fs: entry.fs?,
+            inode: entry.inode,
+        })
+    }
+
+    fn find(fs: &'static dyn FileSystem, inode: InodeId) -> Option<SetName> {
+        let sets = FILEMAP.lock();
+        SetName::of(sets.as_slice(), find_set(sets.as_slice(), fs, inode)?)
+    }
+
+    /// The set `map` names, forgotten or not.
+    fn by_ref(map: FileMapRef) -> Option<SetName> {
+        SetName::of(FILEMAP.lock().as_slice(), map.slot as usize)
+            .filter(|set| set.generation == map.generation)
+    }
+
+    fn names(&self, entry: &PageSet) -> bool {
+        entry.fs.is_some() && entry.generation == self.generation
+    }
+
+    /// The set itself, while it still answers for its inode.
+    fn keyed<'s>(&self, sets: &'s [PageSet]) -> Option<&'s PageSet> {
+        sets.get(self.slot)
+            .filter(|entry| self.names(entry) && !entry.forgotten)
+    }
+
+    fn is_dirtyable(&self) -> bool {
+        self.keyed(FILEMAP.lock().as_slice())
+            .is_some_and(|entry| entry.dirtyable)
+    }
+}
+
 /// Sleeping, because population and writeback reach the filesystem. Holding
 /// an inode's stripe orders a fault's read of it against a `write(2)` to it and
 /// against a rebuild of its extent; faults and writebacks of other files run
@@ -417,6 +484,7 @@ static FILEMAP: SpinLock<[PageSet; MAX_MAPPED_INODES]> = SpinLock::new(
             refs: 0,
             generation: 0,
             dirtyable: false,
+            held: false,
             pending_release: false,
             pending_flush: false,
             forgotten: false,
@@ -454,7 +522,7 @@ fn sealed_under(
     _stripe: &slopos_ostd::sync::MutexGuard<'static, ()>,
     fs: &'static dyn FileSystem,
     inode: InodeId,
-) -> crate::vfs::VfsResult<bool> {
+) -> VfsResult<bool> {
     Ok(fs.stat(inode)?.sealed)
 }
 
@@ -496,6 +564,9 @@ fn resolve(sets: &mut [PageSet], map: FileMapRef) -> Option<&mut PageSet> {
 ///
 /// `owner` is the principal the frames are charged to and whose share the
 /// request is measured against: the mapping process, not the calling task.
+///
+/// The caller holds the inode open across the call: the set takes a hold of
+/// its own here, which must not find the inode already on its way out.
 pub fn reserve_range(
     fs: &'static dyn FileSystem,
     inode: InodeId,
@@ -518,11 +589,34 @@ pub fn reserve_range(
     if writable && sealed_under(&io, fs, inode).map_err(|_| FileMapError::Io)? {
         return Err(FileMapError::WriteRefused);
     }
-    reserve_slot(fs, inode, first_page, page_count, writable, owner)
+    // Taken before the slot, whose lock it must not nest in, and given back
+    // when the set turns out to hold the inode already.
+    orphan::hold_ref(fs, inode).map_err(|e| match e {
+        OpenRefError::Detached => FileMapError::Stale,
+        OpenRefError::TableFull => FileMapError::TooManyInodes,
+    })?;
+    let (reserved, spare) = match reserve_slot(fs, inode, first_page, page_count, writable, owner) {
+        Ok((map, held)) => (Ok(map), held),
+        Err(e) => (Err(e), true),
+    };
+    drop(io);
+    if spare {
+        end_hold(fs, inode);
+    }
+    reserved
+}
+
+/// Give back one hold on an inode, and free the inode if a removed name was
+/// waiting for it. The caller holds no filesystem lock.
+fn end_hold(fs: &'static dyn FileSystem, inode: InodeId) {
+    if orphan::close_ref(fs, inode) {
+        orphan::drain_or_wake(fs);
+    }
 }
 
 /// The bookkeeping half of [`reserve_range`]: claim the slot, widen the extent
-/// and take the mapping's references.
+/// and take the mapping's references. Answers whether the set held its inode
+/// before; it does now.
 #[inline(never)]
 fn reserve_slot(
     fs: &'static dyn FileSystem,
@@ -531,7 +625,7 @@ fn reserve_slot(
     page_count: u32,
     writable: bool,
     owner: AccountId,
-) -> Result<FileMapRef, FileMapError> {
+) -> Result<(FileMapRef, bool), FileMapError> {
     let mut sets = FILEMAP.lock();
 
     let mut owned_sets = 0usize;
@@ -649,8 +743,9 @@ fn reserve_slot(
     take_refs(entry, page_count);
     entry.dirtyable |= writable;
     revive(entry);
+    let held = core::mem::replace(&mut entry.held, true);
 
-    Ok(ref_for(slot, entry.generation))
+    Ok((ref_for(slot, entry.generation), held))
 }
 
 /// The idle set that went idle first, other than `except`.
@@ -832,7 +927,7 @@ fn fill_window(
     // Readahead is best effort: frames the allocator cannot find cost it and
     // nothing else. A write to the file cannot land between the read and the
     // install: the caller holds the inode's I/O stripe across both, and so
-    // does every write, through `write_through` or `around_uncovered_write`.
+    // does every write, through `write_file`.
     let mut fill = FillWindow::new();
     fill.claim(wide)?;
     let mut first = missing.first;
@@ -1211,36 +1306,129 @@ fn claim_unscrubbed_page() -> Result<PhysAddr, FileMapError> {
     Ok(pa)
 }
 
-/// Run a filesystem write the page sets do not see under the inode's I/O
-/// stripe: a fault reading pages ahead holds it from its read to its install,
-/// and a page read ahead of the write would hide it, then write it back over
-/// it if the set is writable.
-pub fn around_uncovered_write(
+/// Write `buf` at `offset`, into the filesystem and into every page of it a set
+/// holds, answering the bytes the filesystem took.
+///
+/// The inode's stripe is held over all of it: a page a fault read before the
+/// write is then in the set to be updated, and one read after it holds the new
+/// bytes. Looking for the pages before taking the stripe would leave a page
+/// that arrived in between with the old ones, for every reader.
+pub fn write_file(
+    fs: &'static dyn FileSystem,
     inode: InodeId,
-    write: impl FnOnce() -> crate::vfs::VfsResult<usize>,
-) -> crate::vfs::VfsResult<usize> {
-    let Ok(_io) = io_lock(inode) else {
-        return Err(crate::vfs::VfsError::Interrupted);
+    offset: u64,
+    buf: &[u8],
+) -> VfsResult<usize> {
+    let _io = io_lock(inode).map_err(|_| VfsError::Interrupted)?;
+    if !holds_pages(fs, inode) {
+        return fs.write(inode, offset, buf);
+    }
+    let size = fs.stat(inode)?.size;
+    if offset > size {
+        zero_past_end(fs, inode, size);
+    }
+    // A read takes no stripe, so what lies past the end is in the set before
+    // the file reaches over it.
+    let grown = offset.saturating_add(buf.len() as u64) > size;
+    if grown {
+        let kept = size.saturating_sub(offset) as usize;
+        store_into_set(fs, inode, offset.max(size), &buf[kept..]);
+    }
+    let result = fs.write(inode, offset, buf);
+    if grown && result != Ok(buf.len()) {
+        let end = fs.stat(inode).map_or(size, |stat| stat.size);
+        zero_past_end(fs, inode, end);
+    }
+    let written = result?;
+    store_into_set(fs, inode, offset, &buf[..written]);
+    Ok(written)
+}
+
+/// Does a set hold any page of `inode`, for a mapping or as a cache?
+fn holds_pages(fs: &'static dyn FileSystem, inode: InodeId) -> bool {
+    let sets = FILEMAP.lock();
+    find_set(sets.as_slice(), fs, inode).is_some_and(|slot| sets[slot].populated > 0)
+}
+
+/// Copy `bytes` into the pages the set holds of `[offset, offset + len)`, a
+/// page to a hold of [`FILEMAP`]. A page it holds none of is the filesystem's.
+fn store_into_set(fs: &'static dyn FileSystem, inode: InodeId, offset: u64, bytes: &[u8]) {
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let at = offset + done as u64;
+        let within = (at % PAGE_SIZE) as usize;
+        let take = (PAGE_SIZE_USIZE - within).min(bytes.len() - done);
+        let sets = FILEMAP.lock();
+        let Some(slot) = find_set(sets.as_slice(), fs, inode) else {
+            return;
+        };
+        if let Some(virt) = sets[slot]
+            .frame_at(at / PAGE_SIZE)
+            .and_then(|pa| pa.try_to_virt())
+        {
+            let _ =
+                slopos_ostd::mm::hhdm_bytes::write_bytes(virt, within, &bytes[done..done + take]);
+        }
+        drop(sets);
+        done += take;
+    }
+}
+
+/// Zero the set's copy of the last page past `size`, before the file grows over
+/// it: a mapping may have stored there, and what it stored is no part of the
+/// file.
+fn zero_past_end(fs: &'static dyn FileSystem, inode: InodeId, size: u64) {
+    static ZEROS: [u8; PAGE_SIZE_USIZE] = [0; PAGE_SIZE_USIZE];
+    let within = (size % PAGE_SIZE) as usize;
+    if within != 0 {
+        store_into_set(fs, inode, size, &ZEROS[within..]);
+    }
+}
+
+/// Set the file's length, under its stripe, with what a set holds of it.
+///
+/// Growing keeps the set. Shrinking first writes back what the new length
+/// keeps, and changes nothing if that fails; only then is the set unkeyed,
+/// whose pages past the end would otherwise answer for the file once it grows
+/// again.
+pub fn resize(fs: &'static dyn FileSystem, inode: InodeId, len: u64) -> VfsResult<()> {
+    let _io = io_lock(inode).map_err(|_| VfsError::Interrupted)?;
+    let Some(set) = SetName::find(fs, inode) else {
+        return fs.truncate(inode, len);
     };
-    write()
+    let size = fs.stat(inode)?.size;
+    if len >= size {
+        zero_past_end(fs, inode, size);
+        return fs.truncate(inode, len);
+    }
+    if set.is_dirtyable() {
+        write_pages(&set, len)?;
+    }
+    fs.truncate(inode, len)?;
+    // Under the stripe still, or a mapping made in between joins the old set.
+    forget_inode(fs, inode);
+    Ok(())
 }
 
 /// Run `seal` on `inode` unless a writable shared mapping holds its set:
 /// what such a mapping stores reaches every `read(2)` of the file, past any
 /// seal. `Busy` then, as Linux refuses `F_SEAL_WRITE` on a memfd so mapped.
+/// What a mapping now gone stored is written first: a sealed file takes none.
 pub fn seal_unmapped(
     fs: &'static dyn FileSystem,
     inode: InodeId,
-    seal: impl FnOnce() -> crate::vfs::VfsResult<()>,
-) -> crate::vfs::VfsResult<()> {
-    let _stripe = io_lock(inode).map_err(|_| crate::vfs::VfsError::Interrupted)?;
-    let mapped = {
-        let sets = FILEMAP.lock();
-        find_set(sets.as_slice(), fs, inode)
-            .is_some_and(|slot| sets[slot].refs > 0 && sets[slot].dirtyable)
-    };
-    if mapped {
-        return Err(crate::vfs::VfsError::Busy);
+    seal: impl FnOnce() -> VfsResult<()>,
+) -> VfsResult<()> {
+    let _stripe = io_lock(inode).map_err(|_| VfsError::Interrupted)?;
+    if let Some(set) = SetName::find(fs, inode)
+        && set.is_dirtyable()
+    {
+        if FILEMAP.lock()[set.slot].refs > 0 {
+            return Err(VfsError::Busy);
+        }
+        if let Some(job) = take_job(set) {
+            write_back(&job)?;
+        }
     }
     seal()
 }
@@ -1311,12 +1499,12 @@ fn rehome(
     }
 }
 
-/// Drop `pages` mapping references, queueing the writeback and the frame frees
-/// when the last one goes.
+/// Drop `pages` mapping references, queueing the writeback, the frame frees and
+/// the end of the inode's hold when the last one goes.
 ///
 /// Must not block, allocate or reach the filesystem: it is reached from process
-/// teardown, under a preempt guard. A forgotten set owes no writeback, so its
-/// frames go back here rather than through the queue.
+/// teardown, under a preempt guard. A forgotten set owes no writeback and holds
+/// no inode, so its frames go back here rather than through the queue.
 pub fn release(map: FileMapRef, pages: u32) {
     let mut sets = FILEMAP.lock();
     let Some(entry) = resolve(sets.as_mut_slice(), map) else {
@@ -1340,25 +1528,29 @@ pub fn release(map: FileMapRef, pages: u32) {
     }
 }
 
-/// Flush an inode's pages and then unkey the set, for a name that is about to
-/// be removed. Must run **before** the removal, while the inode's blocks are
-/// still its own, and with no filesystem lock held.
-pub fn detach_inode(fs: &'static dyn FileSystem, inode: InodeId) {
-    let _ = flush_inode(fs, inode);
-    forget_inode(fs, inode);
-}
-
 /// Take the set for `(fs, inode)` out of lookup and out of writeback.
 ///
 /// Not a free: a live mapping keeps reading the frames, which go back when the
 /// last mapping does. What ends here is the *identity* — the inode number may
-/// be reallocated to another file the moment its name is gone.
+/// be reallocated to another file the moment its name is gone — and with it
+/// the hold on the inode, since nothing is read or written through it again.
 pub fn forget_inode(fs: &'static dyn FileSystem, inode: InodeId) {
-    let mut sets = FILEMAP.lock();
-    let Some(slot) = find_set(sets.as_slice(), fs, inode) else {
-        return;
+    let held = {
+        let mut sets = FILEMAP.lock();
+        let Some(slot) = find_set(sets.as_slice(), fs, inode) else {
+            return;
+        };
+        forget_set(&mut sets[slot])
     };
-    let entry = &mut sets[slot];
+    if held {
+        end_hold(fs, inode);
+    }
+}
+
+/// Unkey one set, dropping it if nothing maps it. Answers whether it held its
+/// inode, a hold the caller now ends.
+#[must_use]
+fn forget_set(entry: &mut PageSet) -> bool {
     if entry.pending_release || entry.pending_flush {
         entry.pending_release = false;
         entry.pending_flush = false;
@@ -1367,9 +1559,11 @@ pub fn forget_inode(fs: &'static dyn FileSystem, inode: InodeId) {
     entry.unindex();
     entry.forgotten = true;
     entry.dirtyable = false;
+    let held = core::mem::replace(&mut entry.held, false);
     if entry.refs == 0 {
         drop_set(entry);
     }
+    held
 }
 
 /// Take every set of `fs` out of lookup, for a filesystem instance about to
@@ -1393,24 +1587,18 @@ pub fn any_mapped(fs: &'static dyn FileSystem, test: impl Fn(InodeId) -> bool) -
 
 /// [`forget_filesystem`] for the sets of `fs` whose inode `test` holds for.
 pub fn forget_where(fs: &'static dyn FileSystem, test: impl Fn(InodeId) -> bool) {
-    let mut sets = FILEMAP.lock();
-    for entry in sets.iter_mut() {
-        if !entry
-            .fs
-            .is_some_and(|mine| same_filesystem(mine, fs) && test(entry.inode))
-        {
-            continue;
-        }
-        if entry.pending_release || entry.pending_flush {
-            entry.pending_release = false;
-            entry.pending_flush = false;
-            PENDING.fetch_sub(1, Ordering::Relaxed);
-        }
-        entry.unindex();
-        entry.forgotten = true;
-        entry.dirtyable = false;
-        if entry.refs == 0 {
-            drop_set(entry);
+    for slot in 0..MAX_MAPPED_INODES {
+        let held = {
+            let mut sets = FILEMAP.lock();
+            let entry = &mut sets[slot];
+            let inode = entry.inode;
+            let named = entry
+                .fs
+                .is_some_and(|mine| same_filesystem(mine, fs) && test(inode));
+            (named && forget_set(entry)).then_some(inode)
+        };
+        if let Some(inode) = held {
+            end_hold(fs, inode);
         }
     }
 }
@@ -1452,39 +1640,24 @@ fn drop_set(entry: &mut PageSet) {
 /// deliberately not written back — answers `Ok`; only a handle naming no set
 /// at all is [`FileMapError::Stale`].
 pub fn flush(map: FileMapRef) -> Result<(), FileMapError> {
-    let inode = live_inode(map).ok_or(FileMapError::Stale)?;
-    let _io = io_lock(inode)?;
-    if !handle_is_live(map) {
+    let set = SetName::by_ref(map).ok_or(FileMapError::Stale)?;
+    let _io = io_lock(set.inode)?;
+    if SetName::by_ref(map).is_none() {
         return Err(FileMapError::Stale);
     }
-    let Some(job) = take_job_by_ref(map) else {
-        return Ok(());
-    };
-    write_back(&job)
-}
-
-/// The inode `map` names, while it names a set.
-fn live_inode(map: FileMapRef) -> Option<InodeId> {
-    let sets = FILEMAP.lock();
-    sets.get(map.slot as usize)
-        .filter(|e| e.fs.is_some() && e.generation == map.generation)
-        .map(|e| e.inode)
-}
-
-/// Does `map` still name a set, forgotten or not?
-fn handle_is_live(map: FileMapRef) -> bool {
-    let sets = FILEMAP.lock();
-    sets.get(map.slot as usize)
-        .is_some_and(|e| e.fs.is_some() && e.generation == map.generation)
+    match take_job(set) {
+        Some(job) => write_back(&job),
+        None => Ok(()),
+    }
 }
 
 /// [`flush`] for every set naming `inode`, for `fsync`/`sync`.
 pub fn flush_inode(fs: &'static dyn FileSystem, inode: InodeId) -> Result<(), FileMapError> {
     let _io = io_lock(inode)?;
-    let Some(job) = take_job_by_inode(fs, inode) else {
-        return Ok(());
-    };
-    write_back(&job)
+    match SetName::find(fs, inode).and_then(take_job) {
+        Some(job) => write_back(&job),
+        None => Ok(()),
+    }
 }
 
 /// Queue a writeback for `msync(MS_ASYNC)`; `false` if the handle names no set.
@@ -1512,64 +1685,39 @@ pub fn pending_count() -> usize {
     PENDING.load(Ordering::Relaxed)
 }
 
-/// One set's pages, lifted out from under the bookkeeping lock so the
-/// writeback runs without it. Unpopulated pages keep their slot, so an index
-/// is still `first_page`-relative.
+/// One set's owed writeback, taken off the queue by whoever holds the inode's
+/// stripe. It names no frame: each page is copied out under [`FILEMAP`], from
+/// the set it names, for as long as that is still the same one.
 struct WriteJob {
-    slot: usize,
-    generation: u32,
-    fs: &'static dyn FileSystem,
-    inode: InodeId,
-    first_page: u64,
-    pages: KVec<PhysAddr>,
+    set: SetName,
     dirtyable: bool,
     release: bool,
-    /// The queue entries the job cleared, for [`requeue_job`].
-    queued: (bool, bool),
 }
 
-/// Snapshot the set in `slot` for writeback, clearing whatever queue entry it
-/// had — a set whose obligation is dropped here re-queues on its next
-/// [`release`], so the loop in [`drain_pending`] always terminates.
+/// Take what the set in `slot` owes, clearing whatever queue entry it had. The
+/// caller holds the inode's stripe, so nothing else writes this set back or
+/// reads into it until the job is done.
 ///
-/// A forgotten set is never a job: the blocks its pages came from may already
-/// belong to something else.
-fn take_job_slot(slot: usize) -> Option<WriteJob> {
+/// `None` for a set recycled since it was named, and for a forgotten one: the
+/// blocks its pages came from may already belong to something else.
+fn take_job(set: SetName) -> Option<WriteJob> {
     let mut sets = FILEMAP.lock();
-    let entry = sets.get_mut(slot)?;
-    let fs = entry.fs?;
-    if entry.forgotten {
+    let entry = &mut sets[set.slot];
+    if !set.names(entry) || entry.forgotten {
         return None;
     }
-    // Staged **before** the obligation is cleared: a failure after the clear
-    // would leave a set with no queue entry and nobody to free it.
-    let mut pages: KVec<PhysAddr> = KVec::new();
-    if pages.try_reserve_exact(entry.pages.len()).is_err() {
-        return None;
-    }
-    for pa in entry.pages.iter() {
-        if pages.push(*pa).is_err() {
-            return None;
-        }
-    }
-    if entry.pending_release || entry.pending_flush {
-        PENDING.fetch_sub(1, Ordering::Relaxed);
-    }
-    let queued = (entry.pending_release, entry.pending_flush);
-    let release = entry.pending_release && entry.refs == 0;
+    // Before the queue entry goes, or `drain_pending` sees neither.
     JOBS_TAKEN.fetch_add(1, Ordering::AcqRel);
+    if entry.pending_release || entry.pending_flush {
+        PENDING.fetch_sub(1, Ordering::Release);
+    }
+    let release = entry.pending_release && entry.refs == 0;
     entry.pending_flush = false;
     entry.pending_release = false;
     Some(WriteJob {
-        slot,
-        generation: entry.generation,
-        fs,
-        inode: entry.inode,
-        first_page: entry.first_page,
-        pages,
+        set,
         dirtyable: entry.dirtyable && entry.populated > 0,
         release,
-        queued,
     })
 }
 
@@ -1581,63 +1729,20 @@ impl Drop for WriteJob {
     }
 }
 
-/// Put back the queue entries a job that never ran took, so the next drain
-/// runs it.
-fn requeue_job(job: &WriteJob) {
-    let mut sets = FILEMAP.lock();
-    let entry = &mut sets[job.slot];
-    if entry.generation != job.generation || entry.fs.is_none() || entry.forgotten {
-        return;
-    }
-    let was_queued = entry.pending_release || entry.pending_flush;
-    // One flag at a time, as `release` keeps them: a release supersedes a
-    // flush.
-    if job.queued.0 {
-        entry.pending_release = true;
-        entry.pending_flush = false;
-    } else if job.queued.1 && !entry.pending_release {
-        entry.pending_flush = true;
-    }
-    if !was_queued && (entry.pending_release || entry.pending_flush) {
-        PENDING.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// The set `map` names, if it is still live.
-fn take_job_by_ref(map: FileMapRef) -> Option<WriteJob> {
-    {
-        let sets = FILEMAP.lock();
-        let entry = sets.get(map.slot as usize)?;
-        if entry.fs.is_none() || entry.generation != map.generation {
-            return None;
-        }
-    }
-    take_job_slot(map.slot as usize)
-}
-
-/// The set holding `(fs, inode)`, if any.
-fn take_job_by_inode(fs: &'static dyn FileSystem, inode: InodeId) -> Option<WriteJob> {
-    let slot = {
-        let sets = FILEMAP.lock();
-        find_set(sets.as_slice(), fs, inode)?
-    };
-    take_job_slot(slot)
-}
-
-/// The next set owing writeback.
-fn take_queued_job() -> Option<WriteJob> {
-    let slot = {
-        let sets = FILEMAP.lock();
-        sets.iter()
-            .position(|e| (e.pending_release || e.pending_flush) && !e.forgotten)?
-    };
-    take_job_slot(slot)
+/// The next set owing writeback. Its queue entry stays until its stripe is
+/// held, so a wait cut short leaves the work queued.
+fn next_queued() -> Option<SetName> {
+    let sets = FILEMAP.lock();
+    let slot = sets
+        .iter()
+        .position(|e| (e.pending_release || e.pending_flush) && !e.forgotten)?;
+    SetName::of(sets.as_slice(), slot)
 }
 
 /// Write a job's pages out, then complete a queued release.
 fn write_back(job: &WriteJob) -> Result<(), FileMapError> {
     let result = if job.dirtyable {
-        write_pages(job)
+        write_pages(&job.set, u64::MAX)
     } else {
         Ok(())
     };
@@ -1651,88 +1756,109 @@ fn write_back(job: &WriteJob) -> Result<(), FileMapError> {
 /// one write and one transaction, where a page at a time is a transaction each.
 const WRITEBACK_BATCH_PAGES: usize = 64;
 
-/// The device-facing half, clamped to the file's current size: the last page of
-/// a mapping may extend past EOF, and writing all of it would grow the file by
-/// whatever the zero-fill put there.
-///
-/// A page nobody faulted is skipped: the set never held its bytes. Runs of
-/// populated pages go out [`WRITEBACK_BATCH_PAGES`] at a time.
-#[inline(never)]
-fn write_pages(job: &WriteJob) -> Result<(), FileMapError> {
-    let size = job.fs.stat(job.inode).map_err(|_| FileMapError::Io)?.size;
-    let mut staging = match KVec::<u8>::zeroed(WRITEBACK_BATCH_PAGES * PAGE_SIZE_USIZE) {
-        Ok(buf) => buf,
-        Err(_) => KVec::<u8>::zeroed(PAGE_SIZE_USIZE).map_err(|_| FileMapError::NoMemory)?,
-    };
-    let batch = staging.len() / PAGE_SIZE_USIZE;
-    let pages = job.pages.as_slice();
-    let mut i = 0usize;
-    while i < pages.len() {
-        if pages[i].is_null() {
-            i += 1;
-            continue;
+/// The staging of a writeback no allocation is to be had for: writing back is
+/// how memory comes free, and a store lost to its shortage is lost for good.
+static SPARE_STAGING: Mutex<[u8; PAGE_SIZE_USIZE]> = Mutex::new(
+    [0; PAGE_SIZE_USIZE],
+    lock_class!("FILEMAP_SPARE_STAGING", LOCK_LEVEL_RESOURCE),
+);
+
+/// The device-facing half, clamped to the file's current size and to `end`:
+/// the last page of a mapping may extend past EOF, and writing all of it would
+/// grow the file by whatever the zero-fill put there.
+fn write_pages(set: &SetName, end: u64) -> Result<(), FileMapError> {
+    let size = set.fs.stat(set.inode).map_err(|_| FileMapError::Io)?.size;
+    let end = size.min(end);
+    for pages in [WRITEBACK_BATCH_PAGES, 1] {
+        if let Ok(mut staging) = KVec::<u8>::zeroed(pages * PAGE_SIZE_USIZE) {
+            return write_runs(set, end, staging.as_mut_slice());
         }
-        let offset = (job.first_page + i as u64) * PAGE_SIZE;
-        if offset >= size {
+    }
+    let mut spare = SPARE_STAGING
+        .lock()
+        .map_err(|_| FileMapError::Interrupted)?;
+    write_runs(set, end, spare.as_mut_slice())
+}
+
+/// Write each run of populated pages below `end`, `staging` at a time. A page
+/// nobody faulted is skipped: the set never held its bytes.
+fn write_runs(set: &SetName, end: u64, staging: &mut [u8]) -> Result<(), FileMapError> {
+    let mut from = 0u64;
+    while let Some(first) = next_populated(set, from) {
+        let offset = first * PAGE_SIZE;
+        if offset >= end {
             break;
         }
         let mut len = 0usize;
-        let mut k = i;
-        while k < pages.len() && k - i < batch && !pages[k].is_null() {
-            let at = (job.first_page + k as u64) * PAGE_SIZE;
-            if at >= size {
+        from = first;
+        for chunk in staging.chunks_mut(PAGE_SIZE_USIZE) {
+            let left = end.saturating_sub(from * PAGE_SIZE);
+            let take = usize::try_from(left).map_or(chunk.len(), |left| left.min(chunk.len()));
+            if take == 0 || !copy_page_out(set, from, &mut chunk[..take]) {
                 break;
             }
-            let n = usize::try_from((size - at).min(PAGE_SIZE)).unwrap_or(PAGE_SIZE_USIZE);
-            let virt = pages[k].try_to_virt().ok_or(FileMapError::Io)?;
-            if !slopos_ostd::mm::hhdm_bytes::read_bytes(
-                virt,
-                0,
-                &mut staging.as_mut_slice()[len..len + n],
-            ) {
-                return Err(FileMapError::Io);
-            }
-            len += n;
-            k += 1;
-            if n < PAGE_SIZE_USIZE {
-                break;
-            }
+            len += take;
+            from += 1;
         }
         let mut done = 0usize;
         while done < len {
-            match job.fs.write(
-                job.inode,
-                offset + done as u64,
-                &staging.as_slice()[done..len],
-            ) {
+            match set
+                .fs
+                .write(set.inode, offset + done as u64, &staging[done..len])
+            {
                 Ok(0) => return Err(FileMapError::Io),
                 Ok(n) => done += n,
                 Err(_) => return Err(FileMapError::Io),
             }
         }
-        i = k;
     }
     Ok(())
+}
+
+/// The first page at or past `from` the set holds.
+fn next_populated(set: &SetName, from: u64) -> Option<u64> {
+    let sets = FILEMAP.lock();
+    let entry = set.keyed(sets.as_slice())?;
+    let skip = usize::try_from(from.saturating_sub(entry.first_page)).ok()?;
+    let at = entry
+        .pages
+        .get(skip..)?
+        .iter()
+        .position(|pa| !pa.is_null())?;
+    Some(entry.first_page + (skip + at) as u64)
+}
+
+/// Copy the head of one page of the set; `false` when it holds none.
+fn copy_page_out(set: &SetName, page: u64, out: &mut [u8]) -> bool {
+    let sets = FILEMAP.lock();
+    set.keyed(sets.as_slice())
+        .and_then(|entry| entry.frame_at(page))
+        .and_then(|pa| pa.try_to_virt())
+        .is_some_and(|virt| slopos_ostd::mm::hhdm_bytes::read_bytes(virt, 0, out))
 }
 
 /// The last mapping is gone and the writeback is out: keep the pages as an
 /// idle cache of the file, or free the slot if there is nothing to keep — or
 /// if the writeback failed, since the pages then hold bytes the filesystem
-/// never took and a cache of them would answer reads with what it lost.
+/// never took and a cache of them would answer reads with what it lost. The
+/// inode's hold ends with it.
 fn finish_release(job: &WriteJob, written: bool) {
-    let mut sets = FILEMAP.lock();
-    let entry = &mut sets[job.slot];
-    if entry.generation != job.generation
-        || entry.refs != 0
-        || entry.fs.is_none()
-        || entry.is_idle()
-    {
-        return;
-    }
-    if entry.populated == 0 || entry.forgotten || !written {
-        drop_set(entry);
-    } else {
-        park_set(entry);
+    let held = {
+        let mut sets = FILEMAP.lock();
+        let entry = &mut sets[job.set.slot];
+        if !job.set.names(entry) || entry.refs != 0 || entry.is_idle() {
+            return;
+        }
+        let held = core::mem::replace(&mut entry.held, false);
+        if entry.populated == 0 || entry.forgotten || !written {
+            drop_set(entry);
+        } else {
+            park_set(entry);
+        }
+        held
+    };
+    if held {
+        end_hold(job.set.fs, job.set.inode);
     }
 }
 
@@ -1741,11 +1867,11 @@ fn finish_release(job: &WriteJob, written: bool) {
 /// Blocks and reaches the filesystem, so the caller must be able to sleep and
 /// hold no filesystem lock.
 pub fn drain_pending() {
-    while PENDING.load(Ordering::Relaxed) != 0 {
-        let Some(job) = take_queued_job() else {
+    while PENDING.load(Ordering::Acquire) != 0 {
+        let Some(set) = next_queued() else {
             break;
         };
-        if !run_job_locked(&job) {
+        if !run_job(set) {
             return;
         }
     }
@@ -1766,31 +1892,30 @@ pub fn drain_pending() {
 /// the filesystem would be lost while the image was marked clean.
 pub fn flush_all() {
     for slot in 0..MAX_MAPPED_INODES {
-        if let Some(job) = take_job_slot(slot)
-            && !run_job_locked(&job)
+        let set = SetName::of(FILEMAP.lock().as_slice(), slot);
+        if let Some(set) = set
+            && !run_job(set)
         {
             return;
         }
     }
 }
 
-/// [`run_job`] under its file's I/O stripe; `false`, with the job queued
-/// again, if the wait for the stripe was interrupted.
-fn run_job_locked(job: &WriteJob) -> bool {
-    let Ok(_io) = io_lock(job.inode) else {
-        requeue_job(job);
-        return false;
-    };
-    run_job(job);
-    true
-}
-
+/// Write one set back under its file's stripe; `false`, with nothing taken off
+/// the queue, if the wait for the stripe was interrupted.
+///
 /// The bytes are lost either way on a failure; re-queueing would spin against
 /// a filesystem that is refusing writes.
-fn run_job(job: &WriteJob) {
-    if let Err(e) = write_back(job) {
-        klog_info!("filemap: writeback of inode {} failed: {:?}", job.inode, e);
+fn run_job(set: SetName) -> bool {
+    let Ok(_io) = io_lock(set.inode) else {
+        return false;
+    };
+    if let Some(job) = take_job(set)
+        && let Err(e) = write_back(&job)
+    {
+        klog_info!("filemap: writeback of inode {} failed: {:?}", set.inode, e);
     }
+    true
 }
 
 /// What a page set holds around a file offset.
@@ -1807,9 +1932,9 @@ pub enum Coverage {
 
 /// Where the page set for `(fs, inode)` stands relative to `offset`.
 ///
-/// One lookup for both questions the `read(2)`/`write(2)` hooks ask, on the
-/// path every regular-file chunk takes: an unmapped file pays one bounded scan
-/// under a spinlock and no filesystem call.
+/// One lookup for both questions the `read(2)` hook asks, on the path every
+/// regular-file chunk takes: an unmapped file pays one bounded scan under a
+/// spinlock and no filesystem call.
 ///
 /// An unfaulted page answers [`Coverage::Above`] the next page boundary rather
 /// than scanning for the next populated one: the filesystem serves that page
@@ -1874,84 +1999,6 @@ pub fn read_through(
         page_off = 0;
     }
     (done > 0).then_some(done)
-}
-
-/// What [`write_through`] did with a `write(2)` chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteThrough {
-    /// Bytes written into the page set; the caller advances by this many.
-    Served(usize),
-    /// No page set covers this offset — the caller writes the filesystem.
-    NotCovered,
-    /// The caller was killed while waiting for the writeback mutex. The
-    /// filesystem must *not* be written behind the set's back: bytes landing
-    /// there would leave every mapper reading stale pages.
-    Interrupted,
-    /// The inode is sealed, or its seal could not be read.
-    Refused(crate::vfs::VfsError),
-}
-
-/// Apply a `write(2)` to the page set, when it covers `offset`.
-///
-/// The bytes are not passed to the filesystem here: the set is the authority
-/// for the pages it holds, and its writeback is what puts them on the device.
-/// The answer stops at the first page nobody has faulted — the filesystem is
-/// still the authority there, and the caller writes the rest itself.
-pub fn write_through(
-    fs: &'static dyn FileSystem,
-    inode: InodeId,
-    offset: u64,
-    buf: &[u8],
-) -> WriteThrough {
-    if buf.is_empty() {
-        return WriteThrough::NotCovered;
-    }
-    // Ordered against an in-flight fault, whose read would otherwise land over
-    // a write that arrived mid-read.
-    let Ok(io) = io_lock(inode) else {
-        return WriteThrough::Interrupted;
-    };
-    match sealed_under(&io, fs, inode) {
-        Ok(true) => return WriteThrough::Refused(crate::vfs::VfsError::PermissionDenied),
-        Ok(false) => {}
-        Err(e) => return WriteThrough::Refused(e),
-    }
-    let mut sets = FILEMAP.lock();
-    let Some(slot) = find_set(sets.as_slice(), fs, inode) else {
-        return WriteThrough::NotCovered;
-    };
-    let entry = &mut sets[slot];
-    // An idle set is a read cache: nothing would write it back, so a write
-    // retires it and goes to the filesystem.
-    if entry.is_idle() {
-        drop_set(entry);
-        return WriteThrough::NotCovered;
-    }
-    let Some((mut idx, mut page_off)) = page_cursor(entry, offset) else {
-        return WriteThrough::NotCovered;
-    };
-    let mut done = 0usize;
-    while done < buf.len() && idx < entry.pages.len() {
-        let pa = entry.pages[idx];
-        if pa.is_null() {
-            break;
-        }
-        let take = (PAGE_SIZE_USIZE - page_off).min(buf.len() - done);
-        let Some(virt) = pa.try_to_virt() else {
-            break;
-        };
-        if !slopos_ostd::mm::hhdm_bytes::write_bytes(virt, page_off, &buf[done..done + take]) {
-            break;
-        }
-        done += take;
-        idx += 1;
-        page_off = 0;
-    }
-    if done == 0 {
-        return WriteThrough::NotCovered;
-    }
-    entry.dirtyable = true;
-    WriteThrough::Served(done)
 }
 
 /// `(index into `pages`, byte offset in that page)` for a file offset the set

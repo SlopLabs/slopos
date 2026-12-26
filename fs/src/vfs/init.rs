@@ -102,6 +102,7 @@ fn ext4_pool_slot_of(fs: &'static dyn FileSystem) -> Option<usize> {
 /// published free before it is reset could be claimed in between, and this
 /// call would then drop the *new* mount's records.
 fn reclaim_retired_slots() {
+    crate::filemap::drain_pending();
     for (idx, state) in RAMFS_POOL_STATE.iter().enumerate() {
         let instance: &'static dyn FileSystem = &RAMFS_POOL[idx];
         if state.load(Ordering::Acquire) != POOL_RETIRED
@@ -118,6 +119,8 @@ fn reclaim_retired_slots() {
             continue;
         }
         forget_filesystem(instance);
+        // A file mapped through a descriptor after the lazy unmount left one.
+        crate::filemap::forget_filesystem(instance);
         RAMFS_POOL[idx].reset();
         state.store(POOL_FREE, Ordering::Release);
     }
@@ -187,6 +190,7 @@ pub(crate) fn ext4_pool_needs_flusher() -> bool {
 /// `POOL_RETIRED -> POOL_BOUND` step makes the teardown exclusive, exactly as
 /// it does for [`reclaim_retired_slots`].
 fn reclaim_retired_ext4_slots() {
+    crate::filemap::drain_pending();
     for (idx, state) in EXT4_POOL_STATE.iter().enumerate() {
         let instance: &'static dyn FileSystem = &EXT4_POOL[idx];
         if state.load(Ordering::Acquire) != POOL_RETIRED
@@ -203,6 +207,7 @@ fn reclaim_retired_ext4_slots() {
             continue;
         }
         forget_filesystem(instance);
+        crate::filemap::forget_filesystem(instance);
         // A teardown that could not take the mount lock leaves the device
         // attached; the slot goes back to retired so the next claim tries
         // again from a task that is not dying.
@@ -459,6 +464,7 @@ pub fn vfs_ext4_unmount_named(target: &[u8]) -> VfsResult<()> {
     if ext4_pool_slot_of(mounted.fs).is_none() {
         return Err(VfsError::InvalidArgument);
     }
+    crate::filemap::drain_pending();
     if has_open_refs(mounted.fs) {
         return Err(VfsError::Busy);
     }

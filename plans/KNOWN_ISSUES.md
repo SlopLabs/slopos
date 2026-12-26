@@ -20,38 +20,19 @@ Fix: advance the epoch under the buddy lock, in the hold that rotates.
 
 ---
 
-## The file map loses track of a page or a file in six places
+## `umount` right after `waitpid` can answer `EBUSY`
 
 **Status**: Open
-**Severity**: High (a write lost or another file's bytes read; all but the
-last need a race, an unlinked file still mapped, or no memory)
-**Component**: `fs/src/filemap.rs`, `fs/src/vfs_file_ops.rs`,
-`fs/src/vfs/orphan.rs`, `fs/src/fileio/fdops.rs`
+**Severity**: Low (passes by itself; a second try succeeds)
+**Component**: `sched/src/task/task_lifecycle.rs` (`mark_task_terminated`),
+`core/src/syscall/fs/mount_handlers.rs`
 
-Found by reading, none reproduced. `memory-reclaim.md` fixes them in its first
-phase, because reclaim turns each from rare to routine.
+A parent is told of a child's end before the child's address space is taken
+down. A mapping holds its file, so a parent that unmounts at once can find a
+filesystem busy with the files of a program it has already waited for. Found
+by reading.
 
-- **A write between a look and a read is hidden.** `write_chunk` asks
-  `coverage_at` with no stripe held. A fault that reads the page in between
-  installs the old bytes; the write then reaches the filesystem alone, and
-  every reader sees the old ones.
-- **A writeback job names frames it does not hold.** `take_job_slot` copies
-  addresses, and `flush_all` waits for the stripe after that. A set that is
-  parked and evicted meanwhile gives its frames away, and the job writes what
-  they hold now into the file.
-- **A deleted file's pages answer for the next file.** A file unlinked while
-  open, then mapped through its descriptor, leaves an idle set under its inode
-  number when it is unmapped and closed. The file that gets the number next
-  reads those pages wherever its own writes have not dropped the set.
-- **`fsync` and `msync` report success with nothing written** when the copy of
-  the set's index finds no memory: `take_job_slot` answers "no job" for both.
-- **A truncate runs beside an `mmap` and a writeback**, `O_TRUNC` alike. It
-  takes no stripe. An `mmap` after `forget_inode` builds a new set from the
-  old bytes, and a writeback that read the size first makes the file longer
-  again.
-- **A truncate loses stores it was not asked to discard.** It forgets the set
-  without writing it, so what a mapping or a `write(2)` left only there is
-  gone, below the new end too, and when the file grows.
+Fix: take the address space down before the parent is told, as Linux does.
 
 ---
 

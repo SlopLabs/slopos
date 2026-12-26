@@ -288,6 +288,16 @@ fn map_page(
     faulted.map(|_| map)
 }
 
+/// Store into a mapped page as its mapping would: the set's frame alone
+/// changes, and only its writeback carries it to the filesystem.
+#[inline(never)]
+fn store(map: FileMapRef, page: u64, within: usize, bytes: &[u8]) -> bool {
+    let mut frame = [slopos_abi::addr::PhysAddr::NULL; 1];
+    filemap::resident_in_set(map, page, &mut frame);
+    slopos_mm::hhdm::PhysAddrHhdm::try_to_virt(frame[0])
+        .is_some_and(|virt| slopos_ostd::mm::hhdm_bytes::write_bytes(virt, within, bytes))
+}
+
 /// Read straight from the filesystem, bypassing the page set.
 #[inline(never)]
 fn fs_read(inode: InodeId, offset: u64, len: usize) -> Option<KVec<u8>> {
@@ -622,7 +632,7 @@ pub fn test_filemap_writeback_skips_unpopulated_pages() -> TestResult {
     filemap::release(map, 1);
 
     const NEW: &[u8] = b"only-the-faulted-page";
-    let _ = crate::vfs_file_ops::write_chunk(test_fs(), inode, PAGE as u64, NEW);
+    let _ = store(map, 1, 0, NEW);
     let flushed = filemap::flush(map);
     let synced = test_fs().sync();
     let head = device_read(inode, 0, 64);
@@ -651,8 +661,8 @@ pub fn test_filemap_writeback_skips_unpopulated_pages() -> TestResult {
     }
 }
 
-/// A `write(2)` into a mapped range lands in the page set, and a read sees it
-/// there while the filesystem still holds the old bytes.
+/// A `write(2)` into a mapped range lands in the page set and in the
+/// filesystem: a read sees it, and nothing is owed for it.
 pub fn test_filemap_write_through_is_read_back() -> TestResult {
     if !ensure_mount() {
         return slopos_testing::fail!("could not build the fixture image");
@@ -667,7 +677,7 @@ pub fn test_filemap_write_through_is_read_back() -> TestResult {
     };
 
     const NEW: &[u8] = b"page-set-authority";
-    let wrote = crate::vfs_file_ops::write_chunk(test_fs(), inode, 64, NEW);
+    let wrote = filemap::write_file(test_fs(), inode, 64, NEW);
     let through = read_path(inode, 64, NEW.len());
     let on_disk = fs_read(inode, 64, NEW.len());
     filemap::release(map, 1);
@@ -682,10 +692,8 @@ pub fn test_filemap_write_through_is_read_back() -> TestResult {
         _ => return slopos_testing::fail!("the read path did not see the stored bytes"),
     }
     match on_disk {
-        Some(got) if got.as_slice() == NEW => {
-            slopos_testing::fail!("the filesystem was written behind the page set's back")
-        }
-        Some(_) => TestResult::Pass,
+        Some(got) if got.as_slice() == NEW => TestResult::Pass,
+        Some(_) => slopos_testing::fail!("the write stopped at the page set"),
         None => slopos_testing::fail!("reading the filesystem failed"),
     }
 }
@@ -746,17 +754,17 @@ pub fn test_filemap_forget_unkeys_the_inode() -> TestResult {
         Err(e) => return slopos_testing::fail!("mapping the page failed: {:?}", e),
     };
     const STORED: &[u8] = b"stored-before-the-unlink";
-    let _ = crate::vfs_file_ops::write_chunk(test_fs(), inode, 0, STORED);
+    let _ = store(map, 0, 0, STORED);
     // The last reference, so the set is queued rather than freed.
     filemap::release(map, 1);
 
     let sets_queued = filemap::mapped_inode_count();
-    filemap::detach_inode(test_fs(), inode);
+    let _ = filemap::flush_inode(test_fs(), inode);
+    filemap::forget_inode(test_fs(), inode);
     let covered = filemap::covers_offset(test_fs(), inode, 0);
     let faulted = filemap::fault_page_in_set(map, 0, false);
     let queued_after = filemap::pending_count();
     let sets_after = filemap::mapped_inode_count();
-    // The flush half ran while the blocks were still the inode's.
     let persisted = fs_read(inode, 0, STORED.len());
     drop_file(b"forgotten");
 
@@ -798,7 +806,7 @@ pub fn test_filemap_flush_reaches_the_device() -> TestResult {
     };
 
     const NEW: &[u8] = b"durable-through-the-page-set";
-    let _ = crate::vfs_file_ops::write_chunk(test_fs(), inode, 128, NEW);
+    let _ = store(map, 0, 128, NEW);
     let flushed = filemap::flush(map);
     let synced = test_fs().sync();
     let from_device = device_read(inode, 128, NEW.len());
@@ -835,7 +843,7 @@ pub fn test_filemap_release_queues_the_writeback() -> TestResult {
     };
 
     const NEW: &[u8] = b"queued-writeback";
-    let _ = crate::vfs_file_ops::write_chunk(test_fs(), inode, 0, NEW);
+    let _ = store(map, 0, 0, NEW);
     filemap::release(map, 1);
 
     let queued = filemap::pending_count();
@@ -1499,20 +1507,22 @@ pub fn test_filemap_a_seal_holds_against_the_page_set() -> TestResult {
         Err(why) => return slopos_testing::fail!("could not seed the fixture file: {}", why),
     };
     let seal = || filemap::seal_unmapped(test_fs(), inode, || test_fs().set_sealed(inode));
+    const STORED: &[u8] = b"before-the-seal!";
     let mapped_seal = match map_page(inode, 0, true, AccountId::NONE) {
         Ok(map) => {
             let sealed = seal();
+            // Owed by a mapping already gone when the seal comes.
+            let _ = store(map, 0, 0, STORED);
             filemap::release(map, 1);
-            filemap::drain_pending();
             sealed
         }
         Err(e) => return slopos_testing::fail!("mapping the page writable failed: {:?}", e),
     };
-    let reader = map_page(inode, 0, false, AccountId::NONE);
     let sealed = seal();
-    let wrote = crate::vfs_file_ops::write_chunk(test_fs(), inode, 0, b"past-the-seal");
-    let through = filemap::write_through(test_fs(), inode, 0, b"past-the-seal");
-    let seen = read_path(inode, 0, 16);
+    let reader = map_page(inode, 0, false, AccountId::NONE);
+    let wrote = filemap::write_file(test_fs(), inode, 0, b"past-the-seal");
+    let seen = read_path(inode, 0, STORED.len());
+    let on_disk = fs_read(inode, 0, STORED.len());
     if let Ok(map) = reader {
         filemap::release(map, 1);
     }
@@ -1528,18 +1538,17 @@ pub fn test_filemap_a_seal_holds_against_the_page_set() -> TestResult {
     if sealed.is_err() {
         return slopos_testing::fail!("a file mapped read-only refused its seal: {:?}", sealed);
     }
-    if wrote != Err(VfsError::PermissionDenied)
-        || through != filemap::WriteThrough::Refused(VfsError::PermissionDenied)
-    {
-        return slopos_testing::fail!(
-            "a write into a sealed file's page set took {:?}, {:?}",
-            wrote,
-            through
-        );
+    // The fixture answers every ext4 refusal with the one error.
+    if wrote.is_ok() {
+        return slopos_testing::fail!("a write into a sealed file's page set was taken");
     }
-    match (seen, pattern(16, 71)) {
-        (Some(seen), Some(want)) if seen.as_slice() == want.as_slice() => TestResult::Pass,
-        _ => slopos_testing::fail!("a sealed file's readers saw other bytes"),
+    match (seen, on_disk) {
+        (Some(seen), Some(on_disk))
+            if seen.as_slice() == STORED && on_disk.as_slice() == STORED =>
+        {
+            TestResult::Pass
+        }
+        _ => slopos_testing::fail!("a sealed file lost what was stored before its seal"),
     }
 }
 
@@ -1660,7 +1669,7 @@ fn idle_set_body(inode: InodeId) -> TestResult {
     }
 
     const NEW: &[u8] = b"written-under-the-cache";
-    if crate::vfs_file_ops::write_chunk(test_fs(), inode, 0, NEW) != Ok(NEW.len()) {
+    if filemap::write_file(test_fs(), inode, 0, NEW) != Ok(NEW.len()) {
         return slopos_testing::fail!("the write was refused");
     }
     match (read_path(inode, 0, NEW.len()), fs_read(inode, 0, NEW.len())) {

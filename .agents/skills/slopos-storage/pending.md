@@ -23,6 +23,18 @@
   from `statfs` of `/` and `/mnt` (`chrome-core/src/disk.rs`). `root=auto` and
   `root=PARTUUID=` leave a disk that refuses writes at `/mnt` and run from
   memory, so what is saved then is lost.
+- **A `write(2)` to a mapped file goes to the filesystem and to the page set
+  both** (`filemap::write_file`), under the inode's stripe from the look to the
+  copy. Only a mapping's stores live in a set alone.
+- **A mapping holds its inode as a descriptor does** (`vfs::orphan`): an
+  unlinked file's untouched pages can still be read, and `umount` of a
+  filesystem with a live mapping is `EBUSY`. A lazy one writes the mapping's
+  pages and ends its writeback. An idle set holds nothing, and whatever frees
+  an inode forgets its set first.
+- **Every change of length goes through `filemap::resize`.** Growing keeps the
+  set; shrinking writes back what stays, truncates, then forgets the set. Unlike
+  Linux, a mapping made before a shrink keeps its old pages, and its later
+  stores reach nobody.
 - Pages to bring up: `architecture/filesystem` (the table under "When a disk
   mounts read-only"), `architecture/storage` ("Disks that come and go": a
   pulled stick turns read-only at its first failed write, not at a read).

@@ -628,11 +628,7 @@ fn truncate_resolved(
     if read_only {
         return Errno::EROFS.raw() as _;
     }
-    // A live page set holds pre-truncate pages, and its writeback would put
-    // them back over the region this call clears. Forgotten, not flushed: the
-    // bytes are the ones the caller asked to discard.
-    crate::filemap::forget_inode(fs, inode);
-    errno_of(fs.truncate(inode, length))
+    errno_of(crate::filemap::resize(fs, inode, length))
 }
 
 pub fn file_chmod_at(
@@ -1697,6 +1693,17 @@ pub fn fileio_open_fd_with_ops_nonblock(
         backing,
         None,
     )
+}
+
+/// Run `f` with what [`fileio_get_open_file_handle`] answers, the open file
+/// held across it: a `close` beside it ends the descriptor, not the file.
+pub fn fileio_with_open_file<R>(
+    table: FdTable,
+    fd: i32,
+    f: impl FnOnce(FileKind, usize, OpenMode) -> R,
+) -> Option<R> {
+    let snap = snapshot(table, fd).ok()?;
+    Some(f(snap.ops().kind(), snap.handle(), snap.status_flags()))
 }
 
 pub fn fileio_get_open_file_handle(table: FdTable, fd: i32) -> Option<(FileKind, usize, OpenMode)> {

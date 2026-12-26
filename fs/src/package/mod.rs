@@ -583,6 +583,7 @@ pub(crate) fn any_retired() -> bool {
 
 /// One pass over the retired activations.
 pub(crate) fn pass() -> reap::Pass {
+    crate::filemap::drain_pending();
     let Ok(_one_at_a_time) = reap::PASSING.lock() else {
         return reap::Pass::default();
     };

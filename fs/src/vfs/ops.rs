@@ -139,11 +139,7 @@ pub fn vfs_open_flags_at(
                 }
             }
             if flags.truncate && flags.writable && stat.file_type == FileType::Regular {
-                // `forget_inode`, not `detach_inode`: a flush would write back
-                // the bytes the truncate discards, and a set left keyed would
-                // put pre-truncate pages back over the zeroed region.
-                crate::filemap::forget_inode(resolved.fs, resolved.inode);
-                resolved.fs.truncate(resolved.inode, 0)?;
+                crate::filemap::resize(resolved.fs, resolved.inode, 0)?;
             }
             Ok(VfsHandle {
                 inode: resolved.inode,
@@ -384,7 +380,9 @@ pub fn set_owner(
 pub fn vfs_set_sealed(path: &[u8]) -> VfsResult<()> {
     let resolved = resolve_path(path)?;
     resolved.check_writable()?;
-    resolved.fs.set_sealed(resolved.inode)
+    crate::filemap::seal_unmapped(resolved.fs, resolved.inode, || {
+        resolved.fs.set_sealed(resolved.inode)
+    })
 }
 
 /// What a `utimensat` asks to set, which decides who may.
@@ -559,20 +557,25 @@ pub fn vfs_unlink_at(path: &[u8], cwd: &[u8], who: &Subject) -> VfsResult<()> {
         return Err(VfsError::IsDirectory);
     }
 
-    let linked = detach_unless_linked(parent.fs, inode)?;
-
     if begin_removal(parent.fs, inode) == DetachPlan::FreeNow {
-        let result = parent.fs.unlink(parent.inode, name);
+        let result = detach_unless_linked(parent.fs, inode)
+            .and_then(|linked| Ok((linked, parent.fs.unlink(parent.inode, name)?)));
         let _ = end_removal(parent.fs, inode, RemovalOutcome::Nothing);
-        forget_if_freed(parent.fs, inode, linked);
-        return result;
+        return result.map(|(linked, ())| {
+            if linked {
+                forget_if_freed(parent.fs, inode);
+            }
+        });
     }
 
     let result = parent.fs.detach(parent.inode, name);
-    forget_if_freed(parent.fs, inode, linked);
     let outcome = match result {
         Ok(Some(_)) => RemovalOutcome::Deferred,
-        _ => RemovalOutcome::Nothing,
+        Ok(None) => {
+            forget_if_freed(parent.fs, inode);
+            RemovalOutcome::Nothing
+        }
+        Err(_) => RemovalOutcome::Nothing,
     };
     // A close that landed inside the scope above is the one case where the
     // free becomes runnable with nobody left to notice.
@@ -583,10 +586,9 @@ pub fn vfs_unlink_at(path: &[u8], cwd: &[u8], who: &Subject) -> VfsResult<()> {
 }
 
 /// Unkey `inode`'s page set ahead of a removal that takes its last name, and
-/// answer whether another name kept it keyed instead. The flush is only safe
-/// while the blocks are still the inode's, and the forget must land before its
-/// number can be reallocated; a name among several changes neither, and
-/// forgetting then would strand every mapping of a file that lives on.
+/// answer whether another name kept it keyed instead. Only for an inode nobody
+/// holds, whose set is then an idle cache with nothing to write back. The
+/// forget must land before the number can be reallocated.
 fn detach_unless_linked(
     fs: &'static dyn crate::vfs::FileSystem,
     inode: InodeId,
@@ -594,7 +596,7 @@ fn detach_unless_linked(
     if fs.stat(inode)?.nlink > 1 {
         return Ok(true);
     }
-    crate::filemap::detach_inode(fs, inode);
+    crate::filemap::forget_inode(fs, inode);
     Ok(false)
 }
 
@@ -602,8 +604,10 @@ fn detach_unless_linked(
 /// inode whose set was left keyed. Forget only: once no name holds the inode,
 /// its blocks are not its own to flush into for long. A stat that fails counts
 /// as freed, since a set left keyed on a freed number attaches to its reuse.
-fn forget_if_freed(fs: &'static dyn crate::vfs::FileSystem, inode: InodeId, linked: bool) {
-    if linked && !fs.stat(inode).is_ok_and(|stat| stat.nlink > 0) {
+/// Not for an inode whose free the filesystem deferred: its number stays its
+/// own until the free, which forgets the set itself.
+fn forget_if_freed(fs: &'static dyn crate::vfs::FileSystem, inode: InodeId) {
+    if !fs.stat(inode).is_ok_and(|stat| stat.nlink > 0) {
         crate::filemap::forget_inode(fs, inode);
     }
 }
@@ -645,7 +649,7 @@ pub fn vfs_rmdir_at(path: &[u8], cwd: &[u8], who: &Subject) -> VfsResult<()> {
             if victim.file_type != FileType::Directory {
                 return Err(VfsError::NotDirectory);
             }
-            crate::filemap::detach_inode(parent.fs, inode);
+            crate::filemap::forget_inode(parent.fs, inode);
         }
         Err(VfsError::NotFound) => check_missing_removable(&parent, who)?,
         Err(e) => return Err(e),
@@ -826,25 +830,32 @@ fn rename_resolved(
         Err(e) => return Err(e),
     };
 
-    let linked = detach_unless_linked(new_parent.fs, displaced)?;
-
     if begin_removal(new_parent.fs, displaced) == DetachPlan::FreeNow {
-        let result = old_parent
-            .fs
-            .rename(old_parent.inode, old_name, new_parent.inode, new_name);
+        let result = detach_unless_linked(new_parent.fs, displaced).and_then(|linked| {
+            old_parent
+                .fs
+                .rename(old_parent.inode, old_name, new_parent.inode, new_name)?;
+            Ok(linked)
+        });
         let _ = end_removal(new_parent.fs, displaced, RemovalOutcome::Nothing);
-        forget_if_freed(new_parent.fs, displaced, linked);
-        return result;
+        return result.map(|linked| {
+            if linked {
+                forget_if_freed(new_parent.fs, displaced);
+            }
+        });
     }
 
     let result =
         old_parent
             .fs
             .rename_detaching(old_parent.inode, old_name, new_parent.inode, new_name);
-    forget_if_freed(new_parent.fs, displaced, linked);
     let outcome = match result {
         Ok(Some(_)) => RemovalOutcome::Deferred,
-        _ => RemovalOutcome::Nothing,
+        Ok(None) => {
+            forget_if_freed(new_parent.fs, displaced);
+            RemovalOutcome::Nothing
+        }
+        Err(_) => RemovalOutcome::Nothing,
     };
     if end_removal(new_parent.fs, displaced, outcome) {
         crate::vfs::orphan::drain_or_wake(new_parent.fs);

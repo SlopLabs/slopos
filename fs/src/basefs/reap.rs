@@ -60,6 +60,8 @@ impl BaseFs {
     }
 
     fn pass(&'static self) -> Pass {
+        // A program that exited holds its files until its mappings are let go.
+        crate::filemap::drain_pending();
         let mut pass = Pass::default();
         let Ok(_one_at_a_time) = PASSING.lock() else {
             return pass;

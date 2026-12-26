@@ -186,7 +186,15 @@ pub(crate) fn umount_path_at(
     // `MNT_DETACH` is cheap here because every filesystem is a `static`: the
     // descriptor holds a `&'static dyn FileSystem` and stays readable after
     // the name is gone.
+    //
+    // What mappings now gone still owe is written and let go first, and a lazy
+    // unmount, which ends a live mapping's writeback, writes its pages now.
     let detach = flags & MNT_DETACH != 0;
+    if last_mount && detach {
+        slopos_fs::filemap::flush_all();
+    } else {
+        slopos_fs::filemap::drain_pending();
+    }
     let busy = last_mount && has_open_refs(mounted.fs);
     if busy && !detach {
         return Err(Errno::EBUSY);

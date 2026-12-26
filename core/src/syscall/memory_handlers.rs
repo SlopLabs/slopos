@@ -166,36 +166,30 @@ define_syscall!(syscall_mmap
     -> Result<u64, Errno>
 {
     if fd.is_present() {
-        let (kind, handle, mode) =
-            slopos_fs::fileio::fileio_get_open_file_handle(process_id, fd.raw())
-                .ok_or(Errno::EBADF)?;
         let process = process_id.process().ok_or(Errno::ESRCH)?;
-        match kind {
-            FileKind::Memfd => {
-                if prot & PROT_EXEC != 0 {
-                    forfeit_program(process);
+        return slopos_fs::fileio::fileio_with_open_file(
+            process_id,
+            fd.raw(),
+            |kind, handle, mode| match kind {
+                FileKind::Memfd => {
+                    if prot & PROT_EXEC != 0 {
+                        forfeit_program(process);
+                    }
+                    let result = slopos_mm::process_vm::process_vm_mmap_shared(
+                        process, addr, length, prot, flags, offset, handle,
+                    );
+                    if result == 0 {
+                        return Err(Errno::ENOMEM);
+                    }
+                    Ok(result)
                 }
-                let result = slopos_mm::process_vm::process_vm_mmap_shared(
-                    process,
-                    addr,
-                    length,
-                    prot,
-                    flags,
-                    offset,
-                    handle,
-                );
-                if result == 0 {
-                    return Err(Errno::ENOMEM);
+                FileKind::Regular => {
+                    mmap_regular_file(process, addr, length, prot, flags, offset, handle, mode)
                 }
-                return Ok(result);
-            }
-            FileKind::Regular => {
-                return mmap_regular_file(
-                    process, addr, length, prot, flags, offset, handle, mode,
-                );
-            }
-            _ => return Err(Errno::EINVAL),
-        }
+                _ => Err(Errno::EINVAL),
+            },
+        )
+        .ok_or(Errno::EBADF)?;
     }
 
     let process = process_id.process().ok_or(Errno::ESRCH)?;
