@@ -2102,17 +2102,6 @@ pub fn current_task_is_kernel() -> bool {
     Current::get().is_none_or(|c| c.task().flags & TASK_FLAG_USER_MODE == 0)
 }
 
-/// The account the running task's allocations are charged to, or
-/// [`AccountId::NONE`] for a task that belongs to no process — which names no
-/// row, so a kernel thread's writeback is accounted to nobody rather than to
-/// whichever process happens to be running.
-pub fn current_task_account() -> slopos_ostd::process::AccountId {
-    use slopos_ostd::process::AccountId;
-    Current::get()
-        .and_then(|c| c.task().process().as_deref().map(|p| p.account()))
-        .unwrap_or(AccountId::NONE)
-}
-
 /// The running task's process; `None` for a kernel thread or no task.
 pub fn current_task_process() -> Option<slopos_ostd::KArc<slopos_ostd::process::Process>> {
     Current::get().and_then(|c| c.task().process())

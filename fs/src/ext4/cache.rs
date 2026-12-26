@@ -2,12 +2,9 @@ use slopos_mm::slab::MAX_ALLOC_SIZE;
 use slopos_ostd::mm::AllocError;
 use slopos_ostd::mm::frame::{Frame, PageCacheMeta};
 use slopos_ostd::mm::init::{Init, Initialised, SlotPtr, init_struct_with};
-use slopos_ostd::process::AccountId;
-use slopos_ostd::process::quota;
 use slopos_ostd::{KBTreeMap, KBox, KVec, write_field};
 
 use super::Ext4Error;
-use super::blockcharge::BlockCharges;
 use super::dirindex::{DirIndexSet, DirProbe};
 use super::journal::{Journal, SPILL_SLOTS};
 use super::ondisk::EXT4_MAX_BLOCK_SIZE;
@@ -265,8 +262,8 @@ pub enum BlockOwner {
 
 impl BlockOwner {
     /// The inode a block belongs to, when the owner names one. `None` for
-    /// allocation state and inode tables, charged to no principal.
-    pub fn charged_inode(self) -> Option<u32> {
+    /// allocation state and inode tables.
+    pub fn inode(self) -> Option<u32> {
         match self {
             BlockOwner::File(ino) => Some(ino),
             _ => None,
@@ -480,17 +477,6 @@ pub struct BlockCache {
     /// Block numbers staged for one log record. Preallocated so a commit
     /// allocates nothing.
     scratch: KVec<u32>,
-    /// Who the open operation's block allocations are charged to.
-    op_account: AccountId,
-    /// Blocks the open operation has been charged for, refunded if it rolls
-    /// back.
-    op_charged: u32,
-    /// Blocks charged for an allocation that then failed, refunded at the
-    /// commit; a rollback gives back `op_charged` in full instead.
-    op_cancelled: u32,
-    /// Which principal each charged block belongs to, so a free credits the
-    /// account that paid.
-    charges: BlockCharges,
     /// Every slot carrying per-operation state — touched, invalidated, or
     /// discardable. Preallocated to [`Self::capacity`] and appended to at
     /// most once per slot per operation, so a commit walks what the operation
@@ -585,10 +571,6 @@ impl BlockCache {
                 write_field!(slot, epoch, 1);
                 write_field!(slot, journal, None);
                 write_field!(slot, scratch, KVec::new());
-                write_field!(slot, op_account, AccountId::NONE);
-                write_field!(slot, op_charged, 0);
-                write_field!(slot, op_cancelled, 0);
-                write_field!(slot, charges, BlockCharges::new().map_err(|_| AllocError)?);
                 write_field!(slot, op_touched_slots, KVec::with_capacity(capacity)?);
                 write_field!(slot, op_dirs, [0u32; OP_DIRS_MAX]);
                 write_field!(slot, op_dirs_len, 0);
@@ -645,73 +627,6 @@ impl BlockCache {
     /// first. `true` with no log at all: there is nothing to run out of.
     pub fn journal_has_headroom(&self) -> bool {
         self.journal.as_ref().is_none_or(|j| j.has_headroom())
-    }
-
-    /// Charge `blocks` to `account` for `ino`, for the open operation.
-    ///
-    /// Op-scoped because the transaction scope lives here: a rollback restores
-    /// the bitmaps, so it owes the charge back too. `try_charge` takes no lock
-    /// and allocates nothing, so this is legal under the mount lock. `ino` is
-    /// what makes the refund answerable — see [`super::blockcharge`].
-    pub fn charge_blocks(
-        &mut self,
-        account: AccountId,
-        ino: Option<u32>,
-        blocks: u32,
-    ) -> Result<(), Ext4Error> {
-        if blocks == 0 {
-            return Ok(());
-        }
-        quota::charge_blocks(account, blocks).map_err(|_| Ext4Error::NoSpace)?;
-        self.op_account = account;
-        self.op_charged = self.op_charged.saturating_add(blocks);
-        self.charges.charge(ino, account, blocks);
-        Ok(())
-    }
-
-    /// Give `blocks` of `ino` back to whoever is charged for them, at the
-    /// commit rather than here: a rollback restores the bitmap and the
-    /// operation would still owe them. The freeing principal is not a
-    /// parameter because it is not the one being credited.
-    pub fn note_blocks_freed(&mut self, ino: Option<u32>, blocks: u32) {
-        if blocks == 0 {
-            return;
-        }
-        self.charges.free(ino, blocks);
-        if self.op_depth == 0 {
-            self.charges.commit();
-        }
-    }
-
-    /// Give back a charge whose allocation never happened.
-    ///
-    /// Not a free: no block changed hands, so only this operation's own record
-    /// is undone. Deferred to the commit because a rollback refunds the whole
-    /// of `op_charged`, this charge among it.
-    pub fn cancel_block_charge(&mut self, account: AccountId, ino: Option<u32>, blocks: u32) {
-        if blocks == 0 {
-            return;
-        }
-        self.charges.cancel(ino, account, blocks);
-        if self.op_depth == 0 {
-            quota::refund_blocks(account, blocks);
-            return;
-        }
-        self.op_cancelled = self.op_cancelled.saturating_add(blocks);
-    }
-
-    fn settle_charges(&mut self, committed: bool) {
-        let (account, charged, cancelled) = (self.op_account, self.op_charged, self.op_cancelled);
-        self.op_account = AccountId::NONE;
-        self.op_charged = 0;
-        self.op_cancelled = 0;
-        if committed {
-            self.charges.commit();
-            quota::refund_blocks(account, cancelled);
-        } else {
-            self.charges.rollback();
-            quota::refund_blocks(account, charged);
-        }
     }
 
     /// Whether the log has filled far enough that the flusher should drain it.
@@ -811,7 +726,6 @@ impl BlockCache {
         self.log_transaction(device)?;
         self.forget_op_frees();
         self.op_depth = 0;
-        self.settle_charges(true);
         self.undo.clear();
         self.undo_overflow = false;
         for k in 0..self.op_touched_slots.len() {
@@ -941,7 +855,7 @@ impl BlockCache {
         if self.op_depth == 0 {
             return;
         }
-        let Some(ino) = owner.charged_inode() else {
+        let Some(ino) = owner.inode() else {
             return;
         };
         let len = self.op_dirs_len as usize;
@@ -1011,10 +925,7 @@ impl BlockCache {
         self.dir_index.is_complete(ino)
     }
 
-    /// Also settles the operation's disk charges, which is why the rollback
-    /// and commit paths both end here.
     fn clear_op_flags(&mut self) {
-        self.settle_charges(false);
         self.undo_overflow = false;
         self.forget_op_slots();
     }

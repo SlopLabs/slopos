@@ -29,14 +29,13 @@
 mod arena;
 mod axis;
 mod charged;
-mod disk;
 mod persons;
 mod token;
 
 pub use arena::{
     AccountCreateError, KindStats, LedgerFault, MAX_ACCOUNT_DEPTH, NO_LIMIT, PagesReconciler,
     TryChargeError, account_count, account_create, account_depth, account_release,
-    account_release_by_slot, fit_disk_blocks, for_each_account, held_by, ledger_audit, quota_mode,
+    account_release_by_slot, for_each_account, held_by, ledger_audit, quota_mode,
     register_pages_reconciler, reset_for_test, root, set_derived_process_limit, set_limit,
     set_quota_mode, stats, try_charge,
 };
@@ -45,7 +44,6 @@ pub use charged::{
     AliasOf, ChargeAuditEntry, Charged, FileBacking, SharedCharge, charge_audit_entries,
     sealed as charged_sealed,
 };
-pub use disk::{blocks_held, charge_blocks, refund_blocks};
 pub use persons::{person_account, person_row};
 pub use token::{Charge, ChargeSlot, Reservation};
 
@@ -108,28 +106,6 @@ mod tests {
         assert_eq!(used(child, ResourceKind::FdSlot), 0);
         assert_eq!(used(parent, ResourceKind::FdSlot), 0);
         assert_eq!(used(root(), ResourceKind::FdSlot), 0);
-    }
-
-    /// `RawBlock` and `PackageUpdate` free a principal of the block
-    /// ceiling, `Mount` does not, and losing them restores the default.
-    #[test]
-    fn the_block_ceiling_follows_the_raw_device_right() {
-        use crate::authority::{CAP_UNIVERSAL, Capability};
-        let _f = fixture();
-        let installer = account(1, root());
-        let limit = |id| stats(id, ResourceKind::DiskBlocks).map(|s| s.limit);
-        let default = slopos_abi::quota::default_process_limit(ResourceKind::DiskBlocks);
-        assert_eq!(limit(installer), Some(default));
-        fit_disk_blocks(installer, CAP_UNIVERSAL | Capability::Mount.bit());
-        assert_eq!(limit(installer), Some(default));
-        fit_disk_blocks(installer, CAP_UNIVERSAL | Capability::RawBlock.bit());
-        assert_eq!(limit(installer), Some(NO_LIMIT));
-        fit_disk_blocks(installer, CAP_UNIVERSAL);
-        assert_eq!(limit(installer), Some(default));
-        fit_disk_blocks(installer, CAP_UNIVERSAL | Capability::PackageUpdate.bit());
-        assert_eq!(limit(installer), Some(NO_LIMIT));
-        fit_disk_blocks(installer, CAP_UNIVERSAL);
-        assert_eq!(limit(installer), Some(default));
     }
 
     /// A person's processes are counted against the person's own ceiling,

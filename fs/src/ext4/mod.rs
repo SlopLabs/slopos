@@ -1,4 +1,3 @@
-pub(crate) mod blockcharge;
 pub mod blockmap;
 pub mod cache;
 pub mod dir;
@@ -468,13 +467,6 @@ impl<'a> Ext4Fs<'a> {
     /// asking, and the mount is shared by every process on it.
     pub fn set_block_reserve(&mut self, reserved: u32) {
         self.geom = self.geom.with_reserve(reserved);
-    }
-
-    /// Charge block allocations through this handle to `account`. Per call,
-    /// like the reserve: the mount is shared and the allocation is the
-    /// caller's.
-    pub fn set_account(&mut self, account: slopos_ostd::process::AccountId) {
-        self.geom = self.geom.with_account(account);
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -1063,9 +1055,7 @@ impl<'a> Ext4Fs<'a> {
         if fresh.requires_readonly() {
             return Err(journal::AttachError::Unsupported);
         }
-        self.geom = geom
-            .with_reserve(self.geom.reserved_blocks())
-            .with_account(self.geom.account());
+        self.geom = geom.with_reserve(self.geom.reserved_blocks());
         self.superblock = fresh;
         Ok(())
     }
@@ -1560,7 +1550,7 @@ impl<'a> Ext4Fs<'a> {
             &mut |b| freed.push(b).map_err(|_| Ext4Error::OutOfMemory),
         )?;
         for blk in freed.iter() {
-            ext4_alloc::free_block(*blk, &geom, superblock, cache, device, owner)?;
+            ext4_alloc::free_block(*blk, &geom, superblock, cache, device)?;
         }
         Ok(())
     }
@@ -2171,7 +2161,6 @@ impl<'a> Ext4Fs<'a> {
                 &mut self.superblock,
                 &mut *self.cache,
                 self.device,
-                owner,
             )?)
         } else {
             None
@@ -2492,7 +2481,6 @@ impl<'a> Ext4Fs<'a> {
                 &mut self.superblock,
                 &mut *self.cache,
                 self.device,
-                BlockOwner::Other,
             )?;
             self.cache.invalidate(block);
         }
@@ -3061,7 +3049,6 @@ impl<'a> Ext4Fs<'a> {
                     &mut self.superblock,
                     &mut *self.cache,
                     self.device,
-                    owner,
                 )?;
             }
         }
@@ -3097,7 +3084,6 @@ impl<'a> Ext4Fs<'a> {
                 &mut self.superblock,
                 &mut *self.cache,
                 self.device,
-                owner,
             )?;
         }
 

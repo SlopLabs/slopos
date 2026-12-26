@@ -279,12 +279,11 @@ fn statfs_agrees_with_fstatfs() -> bool {
 /// The block reserve (`s_r_blocks_count`) is what stops an unprivileged writer
 /// denying the disk to the system.
 ///
-/// The reserve is uid 0's, so the [`FILL_ARG`] children run as uid 1000. Each
-/// writes until refused and exits **leaving its filler in place**; one child's
-/// `DiskBlocks` ceiling can refuse it first, so fillers are spawned until
-/// `f_bavail` reads zero. The discriminating observation is then `f_bfree`:
-/// with a reserve the refused blocks are still free; on a disk that simply
-/// filled, nothing is. Only after that are the fillers removed. An entitled
+/// The reserve is uid 0's, so the [`FILL_ARG`] child runs as uid 1000. It
+/// writes until refused and exits **leaving its filler in place**, and
+/// `f_bavail` must read zero: one process may take all but the reserve. The
+/// discriminating observation is then `f_bfree`: with a reserve the refused
+/// blocks are still free; on a disk that simply filled, nothing is. An entitled
 /// writer spending the reserve is `slopos_fs`'s
 /// `test_ext4_reserve_refuses_unprivileged_allocation`.
 fn the_disk_reserve_refuses_an_unprivileged_filler() -> bool {
@@ -296,33 +295,23 @@ fn the_disk_reserve_refuses_an_unprivileged_filler() -> bool {
         println!("RESERVE: could not hand {FILLER_DIR} to uid {FILLER_UID}: {e}");
         return false;
     }
-    let mut spawned = 0;
-    let verdict = loop {
-        if spawned == MAX_FILLERS {
-            break Err(format!("{MAX_FILLERS} fillers left f_bavail above zero"));
-        }
-        let path = filler_path(spawned);
-        spawned += 1;
-        let _ = fs::remove_file(&path);
-        match spawn_filler(&path) {
-            0 => {}
-            rc => break Err(format!("unprivileged filler {path} exited {rc}")),
-        }
-        let stats = match fs_syscall::statfs_path(b"/\0".as_ptr() as *const c_char) {
-            Ok(stats) => stats,
-            Err(e) => break Err(format!("statfs(\"/\") failed: {e}")),
-        };
-        if stats.f_bavail == 0 {
-            break if stats.f_bfree > 0 {
-                Ok(())
-            } else {
+    let path = format!("{FILLER_DIR}/filler");
+    let _ = fs::remove_file(&path);
+    let verdict = match spawn_filler(&path) {
+        0 => match fs_syscall::statfs_path(b"/\0".as_ptr() as *const c_char) {
+            Ok(stats) if stats.f_bavail != 0 => Err(format!(
+                "one filler was refused with {} blocks still available",
+                stats.f_bavail
+            )),
+            Ok(stats) if stats.f_bfree == 0 => {
                 Err("the disk filled to its last block: nothing was held back".to_string())
-            };
-        }
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("statfs(\"/\") failed: {e}")),
+        },
+        rc => Err(format!("unprivileged filler {path} exited {rc}")),
     };
-    for i in 0..spawned {
-        let _ = fs::remove_file(filler_path(i));
-    }
+    let _ = fs::remove_file(&path);
     let _ = fs::remove_dir(FILLER_DIR);
     match verdict {
         Ok(()) => true,
@@ -333,16 +322,8 @@ fn the_disk_reserve_refuses_an_unprivileged_filler() -> bool {
     }
 }
 
-/// Each filler is held to its own `DiskBlocks` ceiling, so a volume larger
-/// than one ceiling takes several.
-const MAX_FILLERS: usize = 16;
-
 const FILLER_DIR: &str = "/var/reserve-fillers";
 const FILLER_UID: u32 = 1000;
-
-fn filler_path(index: usize) -> String {
-    format!("{FILLER_DIR}/{index}")
-}
 
 /// Run this binary as a [`FILL_ARG`] child of uid [`FILLER_UID`].
 fn spawn_filler(path: &str) -> i32 {
@@ -795,9 +776,16 @@ const SEAL_ARG: &[u8] = b"--seal\0";
 /// with the filler still on disk, so the parent can ask whether anything was
 /// held back. Something must have been written first, and the refusal must be
 /// `ENOSPC`, or a refusal for an unrelated reason reads as the reserve
-/// working. Bounded above the `DiskBlocks` ceiling, so a write that is never
-/// refused ends this process rather than the run.
+/// working. Bounded by the volume, so a write that is never refused ends this
+/// process rather than the run.
 fn fill_until_refused(path: &str) -> i32 {
+    let volume = match fs_syscall::statfs_path(b"/\0".as_ptr() as *const c_char) {
+        Ok(stats) => stats.f_blocks * stats.f_bsize as u64,
+        Err(e) => {
+            println!("RESERVE(child): statfs(\"/\") failed: {e}");
+            return 6;
+        }
+    };
     let Ok(mut f) = File::create(path) else {
         println!("RESERVE(child): create {path} failed");
         return 2;
@@ -805,7 +793,7 @@ fn fill_until_refused(path: &str) -> i32 {
     let chunk = [0xABu8; 64 * 1024];
     let mut written = 0u64;
     let mut refused = None;
-    while written < 512 * 1024 * 1024 {
+    while written < volume {
         match f.write_all(&chunk) {
             Ok(()) => written += chunk.len() as u64,
             Err(e) => {

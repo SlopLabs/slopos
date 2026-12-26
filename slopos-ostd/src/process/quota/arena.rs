@@ -462,9 +462,6 @@ pub fn account_create(id: AccountId, parent: AccountId) -> Result<(), AccountCre
 /// arriving later fails the generation compare and does nothing — which is
 /// what makes a leaked charge self-healing.
 pub fn account_release(id: AccountId) {
-    // Outside the gate, whose body must not walk: the refund walks up through
-    // the still-live row like any other, so the balance moved below excludes it.
-    super::disk::release(id);
     exclusive(|| {
         let Some(row) = row_for(id) else {
             return;
@@ -539,27 +536,11 @@ pub fn account_release_by_slot(slot: u32) {
 }
 
 /// Set the ceiling for one kind: the limits boot derives, `setrlimit`'s
-/// lowering, the block ceiling the raw-device right lifts, and test fixtures.
+/// lowering, and test fixtures.
 pub fn set_limit(id: AccountId, kind: ResourceKind, limit: u32) {
     if let Some(row) = row_for(id) {
         row.limit[kind.index()].store(limit, Ordering::Release);
     }
-}
-
-/// Hold `id` to the per-process block ceiling unless `caps` carry `RawBlock`,
-/// whose holder may write any disk beneath every filesystem anyway, or
-/// `PackageUpdate`: the installer fills a whole root in one process, and
-/// a package's mechanism stores a whole image.
-pub fn fit_disk_blocks(id: AccountId, caps: u64) {
-    use crate::authority::{Capability, mask_permits};
-    let unbounded =
-        mask_permits(caps, Capability::RawBlock) || mask_permits(caps, Capability::PackageUpdate);
-    let limit = if unbounded {
-        NO_LIMIT
-    } else {
-        process_default_limit(ResourceKind::DiskBlocks)
-    };
-    set_limit(id, ResourceKind::DiskBlocks, limit);
 }
 
 /// Debit `n` units of `A` from `account` and every ancestor.

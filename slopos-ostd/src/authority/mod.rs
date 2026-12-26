@@ -114,9 +114,8 @@ pub enum Capability {
     /// routes, the resolver and the DHCP client. Reading it needs nothing.
     NetAdmin,
     /// Block devices beneath every filesystem: reading and writing the block
-    /// nodes, `BLKRRPART`, the crash records, and no per-process `DiskBlocks`
-    /// ceiling. A raw read bypasses every permission above it and recovers
-    /// what a filesystem freed.
+    /// nodes, `BLKRRPART` and the crash records. A raw read bypasses every
+    /// permission above it and recovers what a filesystem freed.
     RawBlock,
     /// Taking a uid or gid the process does not already hold, and setting
     /// the supplementary groups. Moving among its own real, effective and
@@ -139,9 +138,8 @@ pub enum Capability {
     /// Activating and deactivating a package: `pkg_activate` and
     /// `pkg_deactivate`. The kernel takes the caller's word for an image's
     /// digest and attests its programs by it, so this is as much as writing
-    /// what privd's program identity names under `/opt`. Its holder stores
-    /// whole images, so no per-process `DiskBlocks` ceiling binds it.
-    /// Deletion condition: as `BaseUpdate`'s.
+    /// what privd's program identity names under `/opt`. Deletion condition:
+    /// as `BaseUpdate`'s.
     PackageUpdate,
     /// Handing the screen and input seats from the session in front to
     /// another: `seat_switch`. The seats otherwise refuse an equal rank, so

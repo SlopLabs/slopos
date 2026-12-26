@@ -28,22 +28,19 @@ pub enum ResourceKind {
     /// Kernel-internal memory attributable to a principal: page tables, task
     /// stacks, slab backing.
     KernelMeta = 7,
-    /// Filesystem blocks allocated on a mounted disk. A block is 1-4 KiB, so
-    /// it is neither a bare count nor a page.
-    DiskBlocks = 8,
     /// Frames a process holds as its own: its present user leaves but those
     /// of a shared memfd or ring it maps, plus the pages of every memfd it
     /// sized, mapped or not. [`ResourceKind::Pages`] counts what is *mapped*,
     /// which under demand paging is no evidence of memory held.
-    ResidentPages = 9,
+    ResidentPages = 8,
     /// Pages of private memory the kernel has promised a frame for: a lazy
     /// mapping's whole extent at creation, an eagerly placed page as it
     /// lands. The root's ceiling is derived from usable RAM at boot.
-    CommitPages = 10,
+    CommitPages = 9,
 }
 
 /// Width of every per-kind array in an account row.
-pub const KIND_COUNT: usize = 11;
+pub const KIND_COUNT: usize = 10;
 
 impl ResourceKind {
     /// Discriminant order — the iteration order of every dump and every audit.
@@ -56,7 +53,6 @@ impl ResourceKind {
         ResourceKind::PinnedBytes,
         ResourceKind::Custody,
         ResourceKind::KernelMeta,
-        ResourceKind::DiskBlocks,
         ResourceKind::ResidentPages,
         ResourceKind::CommitPages,
     ];
@@ -80,7 +76,6 @@ impl ResourceKind {
             ResourceKind::PinnedBytes => "pinnedbytes",
             ResourceKind::Custody => "custody",
             ResourceKind::KernelMeta => "kernelmeta",
-            ResourceKind::DiskBlocks => "diskblocks",
             ResourceKind::ResidentPages => "residentpages",
             ResourceKind::CommitPages => "commitpages",
         }
@@ -101,17 +96,15 @@ impl ResourceKind {
             | ResourceKind::CommitPages
             | ResourceKind::KernelMeta
             | ResourceKind::PinnedBytes => Unit::Pages,
-            ResourceKind::DiskBlocks => Unit::Blocks,
         }
     }
 
     #[inline]
     pub const fn refund(self) -> Refund {
         match self {
-            // Neither kind has an on-object home for a linear token: a
-            // `Task`'s destruction is deferred to the graveyard, and ext4
-            // records no owner for a block.
-            ResourceKind::Task | ResourceKind::DiskBlocks => Refund::OnExitLatch,
+            // No on-object home for a linear token: a `Task`'s destruction is
+            // deferred to the graveyard.
+            ResourceKind::Task => Refund::OnExitLatch,
             _ => Refund::OnDrop,
         }
     }
@@ -143,7 +136,6 @@ impl ResourceKind {
             | ResourceKind::CommitPages
             | ResourceKind::PinnedBytes
             | ResourceKind::KernelMeta => Errno::ENOMEM,
-            ResourceKind::DiskBlocks => Errno::ENOSPC,
         }
     }
 }
@@ -166,8 +158,6 @@ pub enum Unit {
     Count,
     Bytes,
     Pages,
-    /// A filesystem block, 1-4 KiB depending on the volume.
-    Blocks,
 }
 
 impl Unit {
@@ -177,7 +167,6 @@ impl Unit {
             Unit::Count => "count",
             Unit::Bytes => "bytes",
             Unit::Pages => "pages",
-            Unit::Blocks => "blocks",
         }
     }
 }
@@ -230,12 +219,6 @@ pub const fn default_process_limit(kind: ResourceKind) -> u32 {
         // The ceiling is the machine's, on the root row, derived from usable
         // RAM at boot; per process, `RLIMIT_AS` already bounds what one can ask.
         ResourceKind::CommitPages => NO_LIMIT_SENTINEL,
-        // 256 MiB of blocks at 4 KiB, against a measured worst of 22989: the
-        // linker writing the 94 MB tests kernel. Bounds a process's
-        // *outstanding* allocations, not its footprint: ext4 records
-        // no owner, so the charge is released when the process is retired and
-        // a file it leaves behind costs a later one nothing.
-        ResourceKind::DiskBlocks => 65536,
     }
 }
 
@@ -336,7 +319,6 @@ axes! {
     PinnedBytesAxis,
     CustodyAxis,
     KernelMetaAxis,
-    DiskBlocksAxis,
     ResidentPagesAxis,
     CommitPagesAxis,
 }
@@ -374,7 +356,6 @@ mod tests {
         assert_eq!(ResourceKind::KernelMeta.errno(), Errno::ENOMEM);
         assert_eq!(ResourceKind::ResidentPages.errno(), Errno::ENOMEM);
         assert_eq!(ResourceKind::CommitPages.errno(), Errno::ENOMEM);
-        assert_eq!(ResourceKind::DiskBlocks.errno(), Errno::ENOSPC);
     }
 
     #[test]
@@ -450,7 +431,7 @@ mod tests {
     fn kinds_without_an_on_object_token_home_latch_at_exit() {
         for kind in ResourceKind::ALL {
             let want = match kind {
-                ResourceKind::Task | ResourceKind::DiskBlocks => Refund::OnExitLatch,
+                ResourceKind::Task => Refund::OnExitLatch,
                 _ => Refund::OnDrop,
             };
             assert_eq!(kind.refund(), want, "{kind:?}");

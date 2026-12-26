@@ -557,12 +557,6 @@ pub fn spawn_program_with_cwd(
             .map(|parent| resolve_inherited_job_control(parent, task_id, flags));
         let nice = parent_ref.as_ref().map_or(0, |parent| parent.nice());
 
-        if let Some(Some(account)) =
-            spawn.with_child(|child| child.process().map(|process| process.account()))
-        {
-            slopos_ostd::process::quota::fit_disk_blocks(account, endowed.caps);
-        }
-
         let Some((fg_handoff, displaced_group)) = spawn.with_child(|child| {
             slopos_ostd::task::ops::task_set_caps(child, endowed.caps);
             child.entry_point = entry;
@@ -780,7 +774,7 @@ fn mixed_ids(cred: &Cred) -> bool {
 }
 
 /// `execve` keeps no gated capability: the caller's process keeps only the
-/// universal capabilities it held, and the block ceiling follows.
+/// universal capabilities it held.
 ///
 /// Process-wide, as `caps_drop` is: a sibling thread runs on in the new
 /// image's address space, so a mask left on it would be the old program's.
@@ -788,9 +782,6 @@ fn mixed_ids(cred: &Cred) -> bool {
 pub fn drop_authority_for_exec(task: &slopos_sched::task_struct::Task, task_id: u32) {
     let before = slopos_ostd::task::ops::task_caps(task);
     let after = slopos_sched::task::process_drop_caps(task, !CAP_UNIVERSAL);
-    if let Some(process) = task.process() {
-        slopos_ostd::process::quota::fit_disk_blocks(process.account(), after);
-    }
     if after != before {
         slopos_ostd::klog_debug!(
             "exec: task {} authority {:#x} -> {:#x}",

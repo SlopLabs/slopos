@@ -8,8 +8,8 @@
 //! make that claim true.
 
 use slopos_abi::quota::{
-    CommitPagesAxis, CustodyAxis, DiskBlocksAxis, FdSlot, KernelMetaAxis, ObjectRow, PagesAxis,
-    PinnedBytesAxis, ProcCount, Refund, ResidentPagesAxis, ResourceKind, TaskCount, Unit,
+    CommitPagesAxis, CustodyAxis, FdSlot, KernelMetaAxis, ObjectRow, PagesAxis, PinnedBytesAxis,
+    ProcCount, Refund, ResidentPagesAxis, ResourceKind, TaskCount, Unit,
 };
 
 mod sealed {
@@ -60,7 +60,6 @@ impl_axis! {
     CommitPagesAxis   => CommitPages,   cost = 1;
     PinnedBytesAxis   => PinnedBytes,   cost = 1;
     KernelMetaAxis    => KernelMeta,    cost = 1;
-    DiskBlocksAxis    => DiskBlocks,    cost = 1;
 }
 
 #[cfg(test)]
@@ -85,7 +84,6 @@ mod tests {
         check::<PinnedBytesAxis>(ResourceKind::PinnedBytes);
         check::<CustodyAxis>(ResourceKind::Custody);
         check::<KernelMetaAxis>(ResourceKind::KernelMeta);
-        check::<DiskBlocksAxis>(ResourceKind::DiskBlocks);
         check::<ResidentPagesAxis>(ResourceKind::ResidentPages);
         check::<CommitPagesAxis>(ResourceKind::CommitPages);
     }

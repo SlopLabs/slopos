@@ -16,7 +16,7 @@ use crate::vfs::{
     FileRuns, FileStat, FileSystem, FileType, FsStats, InodeId, Owner, Timestamp, VfsError,
     VfsResult, orphan,
 };
-use slopos_kernel_services::driver_runtime::{current_task_account, current_task_cred};
+use slopos_kernel_services::driver_runtime::current_task_cred;
 use slopos_ostd::KBox;
 use slopos_ostd::authority::{Cap, Seal};
 use slopos_ostd::klog_info;
@@ -524,9 +524,6 @@ impl Ext4Mount {
         if !cached.reserve.admits(current_task_cred().as_ref()) {
             fs.set_block_reserve(cached.reserve.blocks);
         }
-        // Charged whatever the entitlement: spending the system reserve says
-        // nothing about how much of the volume one principal may hold.
-        fs.set_account(current_task_account());
         fs.set_gens(self.dcache.get().map(Ext4Dcache::gens));
         // Classified on reads too, not only in the mutating entry points: a
         // read that finds a group descriptor pointing outside the volume is

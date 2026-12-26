@@ -128,7 +128,6 @@ kernel	slopos_core::exec::tests::test_setup_user_stack_byte_budget_boundary
 kernel	slopos_core::exec::tests::test_setup_user_stack_contract_layout
 kernel	slopos_core::exec::tests::test_setup_user_stack_high_argument_count
 kernel	slopos_core::exec::tests::test_shebang_line_is_one_interpreter_and_one_argument
-kernel	slopos_core::exec::tests::test_the_block_ceiling_follows_the_raw_device_right
 kernel	slopos_core::syscall::tests::test_a_person_s_zombie_holds_their_task_until_the_reap
 kernel	slopos_core::syscall::tests::test_adopted_numbers_are_linux_numbers
 kernel	slopos_core::syscall::tests::test_arch_prctl_set_get_fs_roundtrip
@@ -1567,10 +1566,6 @@ kernel	slopos_fs::tests::dcache::test_ext4_dcache_reused_directory_number
 kernel	slopos_fs::tests::dcache::test_ext4_dcache_stat_follows_every_record_change
 kernel	slopos_fs::tests::dcache::test_ext4_dcache_unlink_and_create
 kernel	slopos_fs::tests::dirchurn::test_ext4_namespace_churn_matches_the_medium
-kernel	slopos_fs::tests::dquota::test_quota_diskblocks_a_full_record_costs_the_crowd
-kernel	slopos_fs::tests::dquota::test_quota_diskblocks_ceiling_refuses_and_refunds
-kernel	slopos_fs::tests::dquota::test_quota_diskblocks_refund_follows_the_allocator
-kernel	slopos_fs::tests::dquota::test_quota_diskblocks_release_at_exit_is_not_inheritance
 kernel	slopos_fs::tests::ext4::test_ext4_a_mapping_that_cannot_grow_leaks_nothing
 kernel	slopos_fs::tests::ext4::test_ext4_a_name_never_reaches_a_reserved_inode
 kernel	slopos_fs::tests::ext4::test_ext4_a_record_spanning_the_tail_is_refused

@@ -50,7 +50,7 @@ impl<'x> TreeStore<'x> {
         superblock: Option<&'x mut Superblock>,
         owner: BlockOwner,
     ) -> Self {
-        let ino = owner.charged_inode().unwrap_or(0);
+        let ino = owner.inode().unwrap_or(0);
         Self {
             root: inode.block_bytes(),
             root_dirty: false,
@@ -77,14 +77,7 @@ impl<'x> TreeStore<'x> {
     fn release(&mut self, raw: u64) -> Result<(), Ext4Error> {
         let block = self.block(raw)?;
         let superblock = self.superblock.as_deref_mut().ok_or(Ext4Error::ReadOnly)?;
-        ext4_alloc::free_block(
-            block,
-            self.geom,
-            superblock,
-            self.cache,
-            self.device,
-            self.owner,
-        )?;
+        ext4_alloc::free_block(block, self.geom, superblock, self.cache, self.device)?;
         self.cache.invalidate(block);
         self.lost += 1;
         Ok(())
@@ -143,14 +136,8 @@ impl Store for TreeStore<'_> {
     fn alloc_node(&mut self, goal: u64) -> Result<u64, Ext4Error> {
         let superblock = self.superblock.as_deref_mut().ok_or(Ext4Error::ReadOnly)?;
         let goal = BlockNum(u32::try_from(goal).unwrap_or(0));
-        let block = ext4_alloc::allocate_block_near(
-            goal,
-            self.geom,
-            superblock,
-            self.cache,
-            self.device,
-            self.owner,
-        )?;
+        let block =
+            ext4_alloc::allocate_block_near(goal, self.geom, superblock, self.cache, self.device)?;
         drop(self.cache.get_zero_owned(block, self.device, self.owner)?);
         self.gained += 1;
         Ok(u64::from(block.raw()))
@@ -264,14 +251,7 @@ impl TreeStore<'_> {
         let block = {
             let superblock = self.superblock.as_deref_mut().ok_or(Ext4Error::ReadOnly)?;
             let goal = BlockNum(u32::try_from(goal).unwrap_or(0));
-            ext4_alloc::allocate_block_near(
-                goal,
-                self.geom,
-                superblock,
-                self.cache,
-                self.device,
-                self.owner,
-            )?
+            ext4_alloc::allocate_block_near(goal, self.geom, superblock, self.cache, self.device)?
         };
         self.gained += 1;
         let zeroed = self
@@ -288,7 +268,7 @@ impl TreeStore<'_> {
 
 /// A file with no blocks yet starts in its inode's own group.
 fn inode_goal(geom: &Ext4Geometry, owner: BlockOwner) -> u64 {
-    let ino = owner.charged_inode().unwrap_or(0);
+    let ino = owner.inode().unwrap_or(0);
     let group = ino.saturating_sub(1) / geom.inodes_per_group().max(1);
     u64::from(geom.first_data_block().raw()) + u64::from(group) * u64::from(geom.blocks_per_group())
 }

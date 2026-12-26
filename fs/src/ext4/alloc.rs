@@ -23,25 +23,17 @@ pub fn allocate_block_near(
     superblock: &mut Superblock,
     cache: &mut BlockCache,
     device: &dyn BlockDevice,
-    owner: BlockOwner,
 ) -> Result<BlockNum, Ext4Error> {
     if !reserve_permits_allocation(geom, superblock) {
         return Err(Ext4Error::NoSpace);
     }
-    // The reserve above is a system floor; this is the per-principal ceiling.
-    // Charged before the search so a caller over it costs no bitmap work, and
-    // given back below if the search finds nothing.
-    cache.charge_blocks(geom.account(), owner.charged_inode(), 1)?;
-    let mut allocated = allocate_searching(goal, geom, superblock, cache, device);
+    let allocated = allocate_searching(goal, geom, superblock, cache, device);
     // Space freed by operations whose records are not durable yet is held
     // back from reuse; one log sync hands it to this search.
     if matches!(allocated, Err(Ext4Error::NoSpace)) && cache.has_blocked_frees() {
-        allocated = cache
+        return cache
             .sync_log(device)
             .and_then(|()| allocate_searching(goal, geom, superblock, cache, device));
-    }
-    if allocated.is_err() {
-        cache.cancel_block_charge(geom.account(), owner.charged_inode(), 1);
     }
     allocated
 }
@@ -99,9 +91,8 @@ pub fn allocate_block(
     superblock: &mut Superblock,
     cache: &mut BlockCache,
     device: &dyn BlockDevice,
-    owner: BlockOwner,
 ) -> Result<BlockNum, Ext4Error> {
-    allocate_block_near(BlockNum::ZERO, geom, superblock, cache, device, owner)
+    allocate_block_near(BlockNum::ZERO, geom, superblock, cache, device)
 }
 
 pub fn allocate_inode(
@@ -140,17 +131,12 @@ pub fn free_block(
     superblock: &mut Superblock,
     cache: &mut BlockCache,
     device: &dyn BlockDevice,
-    owner: BlockOwner,
 ) -> Result<(), Ext4Error> {
     let (group, bit) = geom.locate_block(block).ok_or(Ext4Error::InvalidBlock)?;
     // Before the bitmap moves: no earlier log record may be replayed into
     // this block, because the next allocation may hand it out as file data.
     cache.note_revoke(block, device)?;
     cache.note_block_freed(block);
-    // Deferred to the commit: a rollback restores the bitmap, so an operation
-    // that frees and then fails still owes the block. Credited to the
-    // principal charged for it, not to this caller.
-    cache.note_blocks_freed(owner.charged_inode(), 1);
 
     let mut desc = read_group_desc(group, geom, cache, device)?;
     if left_uninit(&desc, BLOCK_UNINIT, geom) {

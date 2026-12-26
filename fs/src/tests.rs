@@ -1,7 +1,6 @@
 pub mod crash_devfs;
 pub mod dcache;
 pub mod dirchurn;
-pub mod dquota;
 pub mod ext4;
 pub mod filemap;
 pub mod fsperf;
@@ -3781,7 +3780,6 @@ slopos_testing::stest!(
 /// rescanning an allocated prefix, and costs no space: once the tail of the
 /// group runs out, the search comes back for the blocks it skipped.
 pub fn test_ext4_allocation_hint_skips_the_scanned_prefix() -> TestResult {
-    use crate::ext4::cache::BlockOwner;
     use crate::ext4::ext4_alloc::{allocate_block, free_block};
 
     let Some(device) = build_ext2_image(Ext2ImageSpec {
@@ -3799,19 +3797,18 @@ pub fn test_ext4_allocation_hint_skips_the_scanned_prefix() -> TestResult {
     let Ok(mut cache) = BlockCache::new_boxed(geom.block_size(), CACHE_ENTRIES_MIN) else {
         return TestResult::Fail;
     };
-    let owner = BlockOwner::File(11);
 
     let (Ok(first), Ok(second)) = (
-        allocate_block(&geom, &mut sb, &mut cache, &device, owner),
-        allocate_block(&geom, &mut sb, &mut cache, &device, owner),
+        allocate_block(&geom, &mut sb, &mut cache, &device),
+        allocate_block(&geom, &mut sb, &mut cache, &device),
     ) else {
         return slopos_testing::fail!("the fixture had no free blocks to allocate");
     };
-    if free_block(first, &geom, &mut sb, &mut cache, &device, owner).is_err() {
+    if free_block(first, &geom, &mut sb, &mut cache, &device).is_err() {
         return slopos_testing::fail!("freeing a just-allocated block failed");
     }
 
-    let Ok(third) = allocate_block(&geom, &mut sb, &mut cache, &device, owner) else {
+    let Ok(third) = allocate_block(&geom, &mut sb, &mut cache, &device) else {
         return slopos_testing::fail!("allocation after a free failed");
     };
     slopos_testing::assert_test!(
@@ -3825,7 +3822,7 @@ pub fn test_ext4_allocation_hint_skips_the_scanned_prefix() -> TestResult {
     // free, the search rescans from bit 0 and the freed block comes back.
     let mut reused = false;
     for _ in 0..geom.blocks_per_group() {
-        match allocate_block(&geom, &mut sb, &mut cache, &device, owner) {
+        match allocate_block(&geom, &mut sb, &mut cache, &device) {
             Ok(block) => reused |= block.raw() == first.raw(),
             Err(_) => break,
         }

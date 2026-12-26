@@ -1427,63 +1427,6 @@ slopos_testing::stest!(
     suite = exec
 );
 
-/// The raw-device right frees a process of the per-process block ceiling
-/// where a spawn confers it, `Mount` does not, and an `execve` that gives the
-/// right up holds the process to the ceiling again.
-pub fn test_the_block_ceiling_follows_the_raw_device_right() -> TestResult {
-    use slopos_abi::quota::{ResourceKind, default_process_limit};
-    use slopos_abi::task::TASK_FLAG_USER_MODE;
-    use slopos_ostd::authority::{CAP_UNIVERSAL, Capability, mask_permits};
-    use slopos_ostd::process::quota::{NO_LIMIT, fit_disk_blocks, stats};
-    use slopos_ostd::task::ops::{task_caps, task_set_caps};
-    use slopos_sched::task::{task_create, task_find_by_id, task_terminate};
-
-    let id = task_create(
-        b"CeilingTest",
-        slopos_sched::task::task_entry_from_kernel_va(PROCESS_CODE_START_VA as u64),
-        core::ptr::null_mut(),
-        1,
-        TASK_FLAG_USER_MODE,
-    );
-    let Some(task) = task_find_by_id(id) else {
-        return slopos_testing::fail!("no test task");
-    };
-    let Some(account) = task.process().map(|process| process.account()) else {
-        task_terminate(id);
-        return slopos_testing::fail!("the test task has no process");
-    };
-    let limit = || stats(account, ResourceKind::DiskBlocks).map(|row| row.limit);
-
-    task_set_caps(&task, CAP_UNIVERSAL | Capability::Mount.bit());
-    fit_disk_blocks(account, task_caps(&task));
-    let mounting = limit();
-    task_set_caps(&task, CAP_UNIVERSAL | Capability::RawBlock.bit());
-    fit_disk_blocks(account, task_caps(&task));
-    let holding = limit();
-    super::drop_authority_for_exec(&task, id);
-    let gave_up = (
-        limit(),
-        mask_permits(task_caps(&task), Capability::RawBlock),
-    );
-    task_terminate(id);
-
-    let bounded = default_process_limit(ResourceKind::DiskBlocks);
-    if mounting != Some(bounded) || holding != Some(NO_LIMIT) || gave_up != (Some(bounded), false) {
-        return slopos_testing::fail!(
-            "block ceiling holding Mount {:?}, RawBlock {:?}, after an exec gave it up {:?}",
-            mounting,
-            holding,
-            gave_up
-        );
-    }
-    TestResult::Pass
-}
-
-slopos_testing::stest!(
-    name = test_the_block_ceiling_follows_the_raw_device_right,
-    suite = exec
-);
-
 /// An exec keeps only the universal capabilities a task held, whatever it
 /// held, and the signal relation follows the narrowed mask.
 pub fn test_exec_drops_every_gated_capability() -> TestResult {

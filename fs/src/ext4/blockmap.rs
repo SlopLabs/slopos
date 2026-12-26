@@ -255,7 +255,7 @@ fn link_new(
         .get_owned(at.0, device, owner)
         .map(|mut parent| write_ptr(parent.data_mut(), at.1, block));
     if let Err(e) = linked {
-        ext4_alloc::free_block(block, geom, superblock, cache, device, owner)?;
+        ext4_alloc::free_block(block, geom, superblock, cache, device)?;
         return Err(e);
     }
     Ok(block)
@@ -277,13 +277,13 @@ fn allocate_zeroed(
     device: &dyn BlockDevice,
     owner: BlockOwner,
 ) -> Result<BlockNum, Ext4Error> {
-    let block = ext4_alloc::allocate_block(geom, superblock, cache, device, owner)?;
+    let block = ext4_alloc::allocate_block(geom, superblock, cache, device)?;
     let zeroed = match kind {
         BlockKind::Data => cache.get_zero_data(block, device, owner).map(drop),
         BlockKind::Map => cache.get_zero_owned(block, device, owner).map(drop),
     };
     if let Err(e) = zeroed {
-        ext4_alloc::free_block(block, geom, superblock, cache, device, owner)?;
+        ext4_alloc::free_block(block, geom, superblock, cache, device)?;
         return Err(e);
     }
     Ok(block)

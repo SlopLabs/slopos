@@ -78,7 +78,7 @@ fn parse_record(data: &[u8], cursor: usize, block_size: usize) -> Result<DirReco
 /// that is the same fact the name index is keyed by; taking it from there
 /// rather than as a twelfth parameter keeps the two from disagreeing.
 fn dir_ino(owner: BlockOwner) -> u32 {
-    owner.charged_inode().unwrap_or(0)
+    owner.inode().unwrap_or(0)
 }
 
 /// The checksum seed of a directory's blocks, or `None` without checksums.

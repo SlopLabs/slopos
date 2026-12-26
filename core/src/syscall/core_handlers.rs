@@ -622,11 +622,7 @@ define_syscall!(syscall_kconsole (ctx, key: u64) cap(SysInspect)
 
 define_syscall!(syscall_caps_drop (ctx, mask: u64) cap(NoneSelf)
     -> Result<u64, Errno> {
-    let held = slopos_sched::task::process_drop_caps(ctx.task(), mask);
-    if let Some(process) = ctx.task().process() {
-        slopos_ostd::process::quota::fit_disk_blocks(process.account(), held);
-    }
-    Ok(held)
+    Ok(slopos_sched::task::process_drop_caps(ctx.task(), mask))
 });
 
 // A kernel task is `ESRCH`, as `kill` answers.
