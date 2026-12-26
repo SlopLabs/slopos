@@ -268,11 +268,9 @@ pub fn on_syn_ack_retransmit(key: u32) -> Option<TcpOutSegment> {
 /// A child holds a shard slot nothing else reclaims once the listener is gone;
 /// the returned RSTs reset the peers it was still speaking to.
 pub fn release_children_of(socket_id: pcb::SocketId) -> KVec<TcpOutSegment> {
-    let mut ids = [None; table::TOTAL_PCB_SLOTS];
-    let count = table::snapshot_shard_conn_ids(&mut ids);
     let mut orphans = KVec::new();
-    for id in ids.iter().take(count).flatten() {
-        let owned = table::with_pcb(*id, |pcb| {
+    for id in table::live_conns() {
+        let owned = table::with_pcb(id, |pcb| {
             (pcb.socket_id == Some(socket_id)).then(|| {
                 SegmentBuilder::bare_rst(pcb.tuple, pcb.state.snd_nxt_raw()).with_tos(pcb.tos)
             })
@@ -282,7 +280,7 @@ pub fn release_children_of(socket_id: pcb::SocketId) -> KVec<TcpOutSegment> {
             if orphans.push(entry).is_err() {
                 break;
             }
-            table::release(*id);
+            table::release(id);
         }
     }
     orphans
@@ -1613,11 +1611,7 @@ pub fn on_fin_wait2_timeout(conn_id: u32) {
 /// first connection whose RTO deadline has expired at `now_ms`.
 #[cfg(feature = "test-hooks")]
 pub fn retransmit_check(now_ms: u64) -> Option<ConnId> {
-    let mut ids = [None; table::TOTAL_PCB_SLOTS];
-    let n = table::snapshot_shard_conn_ids(&mut ids);
-    for entry in &ids[..n] {
-        let Some(id) = *entry else { continue };
-
+    for id in table::live_conns() {
         #[derive(Clone, Copy)]
         enum Outcome {
             Released,
@@ -1661,10 +1655,7 @@ pub fn retransmit_check(now_ms: u64) -> Option<ConnId> {
 }
 
 pub fn delayed_ack_check(now_ms: u64) -> Option<(ConnId, TcpOutSegment)> {
-    let mut ids = [None; table::TOTAL_PCB_SLOTS];
-    let n = table::snapshot_shard_conn_ids(&mut ids);
-    for entry in &ids[..n] {
-        let Some(id) = *entry else { continue };
+    for id in table::live_conns() {
         if let Some(seg) = table::with_pcb_and_bufs(id, |pcb, buf| {
             let bufs = buf.as_mut()?;
             let tuple = pcb.tuple;

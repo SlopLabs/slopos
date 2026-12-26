@@ -16,8 +16,8 @@ use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use slopos_ostd::klog_debug;
 use slopos_ostd::lock_class;
 
-use slopos_ostd::KBox;
 use slopos_ostd::sync::{Epoch, LOCK_LEVEL_RESOURCE, RcuCell, SpinLock};
+use slopos_ostd::{AllocError, KBox, KVec};
 
 use super::buffer::TcpBufferPair;
 use super::pcb::{Pcb, PcbState};
@@ -26,12 +26,16 @@ use crate::timer;
 
 pub const NUM_SHARDS: usize = 16;
 
-/// 16 × 4 = 64 total established-connection capacity.
-pub const SLOTS_PER_SHARD: usize = 4;
+/// Few shards of many slots: a connection is refused once *its* shard is full,
+/// and the fuller a shard is on average the less its luck matters.
+pub const SLOTS_PER_SHARD: usize = 64;
 
-pub const MAX_LISTENERS: usize = 16;
+pub const MAX_LISTENERS: usize = 64;
 
 pub const TOTAL_PCB_SLOTS: usize = NUM_SHARDS * SLOTS_PER_SHARD;
+
+// [`live_conns`] keeps a shard's occupied slots in one word.
+const _: () = assert!(SLOTS_PER_SHARD <= u64::BITS as usize);
 
 /// Type-safe handle to a connection slot.
 ///
@@ -163,23 +167,40 @@ pub(crate) fn tcp_hash(tuple: &TcpTuple) -> usize {
     ((h >> 48) as usize) & (NUM_SHARDS - 1)
 }
 
+fn copy_of<T: Copy>(from: &KVec<T>) -> Result<KVec<T>, AllocError> {
+    let mut copy = KVec::with_capacity(from.len())?;
+    copy.extend_from_slice(from)?;
+    Ok(copy)
+}
+
 /// Immutable per-shard tuple table, cloned + mutated + RCU-published on every
 /// install/release.
-#[derive(Clone, Default)]
+///
+/// Its arrays are on the heap, a shard's worth being too much for a frame.
 pub struct TcpShardIndex {
-    pub tuples: [Option<TcpTuple>; SLOTS_PER_SHARD],
+    pub tuples: KVec<Option<TcpTuple>>,
     /// Published in the same RCU snapshot as `tuples` so `find` reads a tuple
     /// and its owner's generation in one coherent step; a separate array would
     /// let it mint an id for the wrong occupant.
-    pub generations: [u16; SLOTS_PER_SHARD],
+    pub generations: KVec<u16>,
 }
 
 impl TcpShardIndex {
-    pub const fn empty() -> Self {
-        Self {
-            tuples: [const { None }; SLOTS_PER_SHARD],
-            generations: [1; SLOTS_PER_SHARD],
-        }
+    fn empty() -> Result<Self, AllocError> {
+        let mut index = Self {
+            tuples: KVec::new(),
+            generations: KVec::new(),
+        };
+        index.tuples.resize(SLOTS_PER_SHARD, None)?;
+        index.generations.resize(SLOTS_PER_SHARD, 1)?;
+        Ok(index)
+    }
+
+    fn try_clone(&self) -> Result<Self, AllocError> {
+        Ok(Self {
+            tuples: copy_of(&self.tuples)?,
+            generations: copy_of(&self.generations)?,
+        })
     }
 
     #[inline]
@@ -224,19 +245,28 @@ pub struct ListenerKey {
 
 /// Immutable listener-key table. Cloned + mutated + RCU-published on
 /// every listener install/release.
-#[derive(Clone, Default)]
 pub struct ListenerIndex {
-    pub entries: [Option<ListenerKey>; MAX_LISTENERS],
+    pub entries: KVec<Option<ListenerKey>>,
     /// As [`TcpShardIndex::generations`].
-    pub generations: [u16; MAX_LISTENERS],
+    pub generations: KVec<u16>,
 }
 
 impl ListenerIndex {
-    pub const fn empty() -> Self {
-        Self {
-            entries: [const { None }; MAX_LISTENERS],
-            generations: [1; MAX_LISTENERS],
-        }
+    fn empty() -> Result<Self, AllocError> {
+        let mut index = Self {
+            entries: KVec::new(),
+            generations: KVec::new(),
+        };
+        index.entries.resize(MAX_LISTENERS, None)?;
+        index.generations.resize(MAX_LISTENERS, 1)?;
+        Ok(index)
+    }
+
+    fn try_clone(&self) -> Result<Self, AllocError> {
+        Ok(Self {
+            entries: copy_of(&self.entries)?,
+            generations: copy_of(&self.generations)?,
+        })
     }
 
     /// Match `(local_ip, local_port)` against the index. Exact-IP first,
@@ -432,18 +462,20 @@ pub fn alloc_ephemeral_port() -> Option<u16> {
     None
 }
 
-fn load_shard_index(shard_idx: usize) -> TcpShardIndex {
-    TCP_SHARDS_INDEX[shard_idx]
-        .load()
-        .map(|g| (*g).clone())
-        .unwrap_or_default()
+/// A copy of the shard's index to change and publish, boxed before anything
+/// else moves so that publishing it cannot fail.
+fn load_shard_index(shard_idx: usize) -> Result<KBox<TcpShardIndex>, AllocError> {
+    KBox::try_new(match TCP_SHARDS_INDEX[shard_idx].load() {
+        Some(index) => index.try_clone()?,
+        None => TcpShardIndex::empty()?,
+    })
 }
 
-fn load_listener_index() -> ListenerIndex {
-    TCP_LISTENERS_INDEX
-        .load()
-        .map(|g| (*g).clone())
-        .unwrap_or_default()
+fn load_listener_index() -> Result<KBox<ListenerIndex>, AllocError> {
+    KBox::try_new(match TCP_LISTENERS_INDEX.load() {
+        Some(index) => index.try_clone()?,
+        None => ListenerIndex::empty()?,
+    })
 }
 
 /// Install an established/transient connection (SYN_SENT / SYN_RECV /
@@ -456,7 +488,7 @@ pub fn install_established(
     let shard_idx = tcp_hash(&tuple);
     let _w = TCP_SHARDS_WRITE[shard_idx].lock();
 
-    let mut idx = load_shard_index(shard_idx);
+    let mut idx = load_shard_index(shard_idx)?;
     let free_slot = match idx.first_free() {
         Some(slot) => slot,
         None => evict_oldest_time_wait(shard_idx, &mut idx).ok_or(TcpError::TableFull)?,
@@ -482,8 +514,7 @@ pub fn install_established(
     }
 
     idx.tuples[free_slot] = Some(tuple);
-    let new_box = KBox::try_new(idx)?;
-    TCP_SHARDS_INDEX[shard_idx].replace(new_box);
+    TCP_SHARDS_INDEX[shard_idx].replace(idx);
 
     Ok(ConnId::new_shard(shard_idx, free_slot, generation))
 }
@@ -540,7 +571,7 @@ pub fn install_listener(
 ) -> Result<ConnId, TcpError> {
     let _w = TCP_LISTENERS_WRITE.lock();
 
-    let mut idx = load_listener_index();
+    let mut idx = load_listener_index()?;
     if idx.port_in_use(tuple.local_ip, tuple.local_port) {
         return Err(TcpError::AddrInUse);
     }
@@ -562,8 +593,7 @@ pub fn install_listener(
         local_ip: tuple.local_ip,
         local_port: tuple.local_port,
     });
-    let new_box = KBox::try_new(idx)?;
-    TCP_LISTENERS_INDEX.replace(new_box);
+    TCP_LISTENERS_INDEX.replace(idx);
 
     Ok(ConnId::new_listener(free_slot, generation))
 }
@@ -581,14 +611,16 @@ pub fn release(id: ConnId) {
     }
     if id.is_listener() {
         let _w = TCP_LISTENERS_WRITE.lock();
-        let mut idx = load_listener_index();
-        if !generation_matches(id, idx.generations[id.slot()]) {
+        let live = TCP_LISTENERS_INDEX
+            .load()
+            .is_some_and(|idx| generation_matches(id, idx.generations[id.slot()]));
+        if !live {
             return;
         }
-        idx.entries[id.slot()] = None;
-        idx.generations[id.slot()] = next_generation(idx.generations[id.slot()]);
-        if let Ok(new_box) = KBox::try_new(idx) {
-            TCP_LISTENERS_INDEX.replace(new_box);
+        if let Ok(mut idx) = load_listener_index() {
+            idx.entries[id.slot()] = None;
+            idx.generations[id.slot()] = next_generation(idx.generations[id.slot()]);
+            TCP_LISTENERS_INDEX.replace(idx);
         }
         let mut slot = TCP_LISTENER_SLOTS[id.slot()].lock();
         if let Some(s) = slot.as_ref() {
@@ -600,14 +632,16 @@ pub fn release(id: ConnId) {
 
     let shard_idx = id.shard();
     let _w = TCP_SHARDS_WRITE[shard_idx].lock();
-    let mut idx = load_shard_index(shard_idx);
-    if !generation_matches(id, idx.generations[id.slot()]) {
+    let live = TCP_SHARDS_INDEX[shard_idx]
+        .load()
+        .is_some_and(|idx| generation_matches(id, idx.generations[id.slot()]));
+    if !live {
         return;
     }
-    idx.tuples[id.slot()] = None;
-    idx.generations[id.slot()] = next_generation(idx.generations[id.slot()]);
-    if let Ok(new_box) = KBox::try_new(idx) {
-        TCP_SHARDS_INDEX[shard_idx].replace(new_box);
+    if let Ok(mut idx) = load_shard_index(shard_idx) {
+        idx.tuples[id.slot()] = None;
+        idx.generations[id.slot()] = next_generation(idx.generations[id.slot()]);
+        TCP_SHARDS_INDEX[shard_idx].replace(idx);
     }
     let mut slot = TCP_PCB_SLOTS[id.linear_slot()].lock();
     if let Some(s) = slot.as_ref() {
@@ -717,23 +751,36 @@ pub fn with_listener_slot_mut<T>(slot: usize, f: impl FnOnce(&mut Pcb) -> T) -> 
     guard.as_mut().map(|s| f(&mut s.pcb))
 }
 
-/// Snapshot the currently-live shard ConnIds from the published indices.
-/// They may go stale before the caller acts on them, so the caller's loop
-/// body must tolerate a vacant slot.
-pub fn snapshot_shard_conn_ids(out: &mut [Option<ConnId>; TOTAL_PCB_SLOTS]) -> usize {
+/// The connections installed, a shard's as of when the walk reaches it. One
+/// may be gone by the time the caller acts on it, so the caller's loop body
+/// must tolerate a vacant slot; no epoch is held between two of them.
+pub fn live_conns() -> impl Iterator<Item = ConnId> {
+    (0..NUM_SHARDS).flat_map(|shard| {
+        let mut occupied = occupied_slots(shard);
+        core::iter::from_fn(move || {
+            let slot = (occupied != 0).then(|| occupied.trailing_zeros() as usize)?;
+            occupied &= occupied - 1;
+            Some(conn_id_at(shard, slot))
+        })
+        .flatten()
+    })
+}
+
+fn occupied_slots(shard: usize) -> u64 {
     let _g = NET_EPOCH.enter();
-    let mut n = 0;
-    for (shard_idx, cell) in TCP_SHARDS_INDEX.iter().enumerate() {
-        if let Some(idx) = cell.load() {
-            for (slot, entry) in idx.tuples.iter().enumerate() {
-                if entry.is_some() && n < out.len() {
-                    out[n] = Some(ConnId::new_shard(shard_idx, slot, idx.generations[slot]));
-                    n += 1;
-                }
-            }
-        }
-    }
-    n
+    TCP_SHARDS_INDEX[shard].load().map_or(0, |idx| {
+        idx.tuples
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (slot, t)| bits | u64::from(t.is_some()) << slot)
+    })
+}
+
+fn conn_id_at(shard: usize, slot: usize) -> Option<ConnId> {
+    let _g = NET_EPOCH.enter();
+    let idx = TCP_SHARDS_INDEX[shard].load()?;
+    idx.tuples[slot]?;
+    Some(ConnId::new_shard(shard, slot, idx.generations[slot]))
 }
 
 /// Clear every PCB slot and reset the index cells. Test-only.
@@ -751,13 +798,12 @@ pub fn clear_all() {
             }
             *guard = None;
         }
-        let mut idx = load_shard_index(shard_idx);
-        for s in 0..SLOTS_PER_SHARD {
-            idx.tuples[s] = None;
-            idx.generations[s] = next_generation(idx.generations[s]);
-        }
-        if let Ok(new_box) = KBox::try_new(idx) {
-            TCP_SHARDS_INDEX[shard_idx].replace(new_box);
+        if let Ok(mut idx) = load_shard_index(shard_idx) {
+            for s in 0..SLOTS_PER_SHARD {
+                idx.tuples[s] = None;
+                idx.generations[s] = next_generation(idx.generations[s]);
+            }
+            TCP_SHARDS_INDEX[shard_idx].replace(idx);
         }
     }
     {
@@ -769,13 +815,12 @@ pub fn clear_all() {
             }
             *guard = None;
         }
-        let mut idx = load_listener_index();
-        for s in 0..MAX_LISTENERS {
-            idx.entries[s] = None;
-            idx.generations[s] = next_generation(idx.generations[s]);
-        }
-        if let Ok(new_box) = KBox::try_new(idx) {
-            TCP_LISTENERS_INDEX.replace(new_box);
+        if let Ok(mut idx) = load_listener_index() {
+            for s in 0..MAX_LISTENERS {
+                idx.entries[s] = None;
+                idx.generations[s] = next_generation(idx.generations[s]);
+            }
+            TCP_LISTENERS_INDEX.replace(idx);
         }
     }
     NEXT_EPHEMERAL_PORT.store(49152, Ordering::Relaxed);

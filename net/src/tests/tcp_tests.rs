@@ -443,7 +443,7 @@ pub fn test_tcp_table_full_returns_error() -> TestResult {
     // table does and exact total capacity is never reachable.
     let mut established = 0;
     let mut saw_table_full = false;
-    for i in 0..512u32 {
+    for i in 0..2 * table::TOTAL_PCB_SLOTS as u32 {
         match tcp::connect(LOCAL_IP, REMOTE_IP, 80 + (i as u16)) {
             Ok(_) => established += 1,
             Err(TcpError::TableFull) => {
@@ -456,8 +456,8 @@ pub fn test_tcp_table_full_returns_error() -> TestResult {
     }
     assert_test!(saw_table_full, "should eventually get TableFull");
     assert_test!(
-        established >= SLOTS_PER_SHARD,
-        "should fill at least one shard"
+        established >= table::TOTAL_PCB_SLOTS / 2,
+        "one full shard should not refuse a table half empty"
     );
     pass!()
 }
@@ -509,24 +509,25 @@ fn install_time_wait(tuple: TcpTuple, entry_ms: u64, owed: bool) -> Option<ConnI
 /// bytes: that one keeps its slot even when it is the only TIME_WAIT left.
 pub fn test_tcp_full_shard_evicts_oldest_time_wait() -> TestResult {
     let _scope = enter_scope!();
-    const NEEDED: usize = 2 * SLOTS_PER_SHARD;
+    const WAITING: usize = 4;
     let shard = table::tcp_hash(&tuple_for_port(20_000));
-    let mut tuples = [tuple_for_port(0); NEEDED];
-    let mut found = 0;
-    let mut port = 20_000u16;
-    while found < NEEDED {
-        let t = tuple_for_port(port);
-        if table::tcp_hash(&t) == shard {
-            tuples[found] = t;
-            found += 1;
+    let mut in_shard = (20_000..u16::MAX)
+        .map(tuple_for_port)
+        .filter(|t| table::tcp_hash(t) == shard);
+    let mut next = || in_shard.next().unwrap_or(TcpTuple::ZERO);
+    let waiting: [TcpTuple; WAITING] = core::array::from_fn(|_| next());
+    let fresh: [TcpTuple; WAITING] = core::array::from_fn(|_| next());
+    // Live connections in the rest of the shard, which nothing may evict.
+    for _ in WAITING..SLOTS_PER_SHARD {
+        let live = PcbState::SynSent(SynSentState::new(SeqNum::new(0x1000)));
+        if table::install_established(next(), live, |_| {}).is_err() {
+            return fail!("the shard filled early");
         }
-        port += 1;
     }
-    let (waiting, fresh) = tuples.split_at(SLOTS_PER_SHARD);
 
-    let entry_ms: [u64; SLOTS_PER_SHARD] = [400, 100, 300, 200];
+    let entry_ms: [u64; WAITING] = [400, 100, 300, 200];
     let owed = 1usize;
-    let mut waiting_ids = [ConnId::SENTINEL; SLOTS_PER_SHARD];
+    let mut waiting_ids = [ConnId::SENTINEL; WAITING];
     for (i, t) in waiting.iter().enumerate() {
         match install_time_wait(*t, entry_ms[i], i == owed) {
             Some(id) => waiting_ids[i] = id,
@@ -569,7 +570,7 @@ pub fn test_tcp_full_shard_evicts_oldest_time_wait() -> TestResult {
     }
 
     match table::install_established(
-        fresh[SLOTS_PER_SHARD - 1],
+        fresh[WAITING - 1],
         PcbState::SynSent(SynSentState::new(SeqNum::new(0x1000))),
         |_| {},
     ) {

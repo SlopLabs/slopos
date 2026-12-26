@@ -156,11 +156,8 @@ pub fn test_demux_install_release_cycle_consistency() -> TestResult {
 }
 
 fn active_among(ids: &[Option<ConnId>]) -> usize {
-    let mut live = [None; table::TOTAL_PCB_SLOTS];
-    let n = table::snapshot_shard_conn_ids(&mut live);
-    ids.iter()
-        .flatten()
-        .filter(|id| live[..n].contains(&Some(**id)))
+    table::live_conns()
+        .filter(|id| ids.contains(&Some(*id)))
         .count()
 }
 
