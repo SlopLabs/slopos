@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, Write};
 
 use super::io::Sink;
 use super::opts::{Opt, Opts, parse_u64};
@@ -15,7 +15,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "sort",
         desc: "Sort lines of text",
-        usage: "sort [-rnufbi] [-k keydef] [-t sep] [-o file] [file...]",
+        usage: SORT_USAGE,
         run: sort,
     },
     Tool {
@@ -26,7 +26,7 @@ pub static TOOLS: &[Tool] = &[
     },
 ];
 
-const SORT_USAGE: &str = "sort [-rnufbi] [-k keydef] [-t sep] [-o file] [file...]";
+const SORT_USAGE: &str = "sort [-rnufbiz] [-k keydef] [-t sep] [-o file] [file...]";
 const UNIQ_USAGE: &str = "uniq [-cdui] [-f fields] [-s chars] [input [output]]";
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -64,11 +64,12 @@ struct Key {
 fn sort(ctx: &mut Ctx, argv: &[&[u8]]) -> i32 {
     let mut global = Flags::default();
     let mut unique = false;
+    let mut end = b'\n';
     let mut sep: Option<u8> = None;
     let mut output: Option<&[u8]> = None;
     let mut keys: Vec<Key> = Vec::new();
 
-    let mut opts = Opts::new(argv, "bfinrut:k:o:");
+    let mut opts = Opts::new(argv, "bfinruzt:k:o:");
     for opt in opts.by_ref() {
         match opt {
             Opt::Flag(b'b') => global.blanks = true,
@@ -77,6 +78,7 @@ fn sort(ctx: &mut Ctx, argv: &[&[u8]]) -> i32 {
             Opt::Flag(b'n') => global.numeric = true,
             Opt::Flag(b'r') => global.reverse = true,
             Opt::Flag(b'u') => unique = true,
+            Opt::Flag(b'z') => end = 0,
             Opt::Value(b't', value) => {
                 if value.len() != 1 {
                     ctx.warn(b"field separator must be a single byte");
@@ -108,7 +110,7 @@ fn sort(ctx: &mut Ctx, argv: &[&[u8]]) -> i32 {
     let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut status = 0;
     for &operand in input::sources(operands) {
-        if !read_lines(ctx, operand, &mut lines) {
+        if !read_lines(ctx, operand, end, &mut lines) {
             status = 1;
         }
     }
@@ -150,7 +152,7 @@ fn sort(ctx: &mut Ctx, argv: &[&[u8]]) -> i32 {
         out.extend_from_slice(&lines[index]);
         // Sorting reorders lines, so an unterminated last input line cannot
         // stay unterminated without gluing itself to a neighbour.
-        out.push(b'\n');
+        out.push(end);
     }
 
     match write_out(ctx, output, &out) {
@@ -159,16 +161,19 @@ fn sort(ctx: &mut Ctx, argv: &[&[u8]]) -> i32 {
     }
 }
 
-fn read_lines(ctx: &mut Ctx, operand: &[u8], lines: &mut Vec<Vec<u8>>) -> bool {
+fn read_lines(ctx: &mut Ctx, operand: &[u8], end: u8, lines: &mut Vec<Vec<u8>>) -> bool {
     let Some(source) = input::open(ctx, operand) else {
         return false;
     };
     let mut reader = input::buffered(source);
-    let mut buf = Vec::new();
     loop {
-        match input::read_line(&mut reader, &mut buf) {
+        let mut line = Vec::new();
+        match reader.read_until(end, &mut line) {
             Ok(0) => return true,
-            Ok(_) => lines.push(input::trim_newline(&buf).to_vec()),
+            Ok(_) => {
+                line.pop_if(|last| *last == end);
+                lines.push(line);
+            }
             Err(error) => {
                 ctx.warn_io(operand, &error);
                 return false;

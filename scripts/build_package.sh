@@ -30,8 +30,9 @@ esac
 (cd "$REPO_ROOT" && CARGO_TARGET_DIR="$TARGET_DIR" $CARGO build --locked --release --quiet -p slopos-package -p slopos-xtask)
 # Every ELF file outside lib/ is a program, as the image check holds it.
 find "$DIR" \( -path "$DIR/lib" -o -path "$DIR/.package" \) -prune -o -type f -exec sh -c '
+    magic="$(printf "\177ELF")"
     for file; do
-        if [ "$(head -c 4 "$file" | od -An -c | tr -d " ")" = 177ELF ]; then
+        if [ "$(head -c 4 "$file" | tr -d "\000")" = "$magic" ]; then
             printf "%s\0" "$file"
         fi
     done' sh {} + | xargs -0r "$TARGET_DIR/release/xtask" programs

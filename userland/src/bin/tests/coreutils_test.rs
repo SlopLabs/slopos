@@ -130,8 +130,14 @@ fn text_tools_answer_as_posix_says() -> bool {
         eprintln!("coreutils_test: writing the fixture failed");
         return false;
     }
+    if fs::write("names", "b\nx\0c\0a\0b\nx\0").is_err() {
+        eprintln!("coreutils_test: writing the NUL-ended fixture failed");
+        return false;
+    }
 
     expect("wc", &["-l", "data"], "4 data\n")
+        && expect("sort", &["-z", "names"], "a\0b\nx\0b\nx\0c\0")
+        && expect("sort", &["-zu", "names"], "a\0b\nx\0c\0")
         && expect("grep", &["-c", "beta", "data"], "2\n")
         && expect("cut", &["-d:", "-f1", "data"], "beta\nalpha\nbeta\ngamma\n")
         && expect("sort", &["-u", "data"], "alpha:1\nbeta:2\ngamma:3\n")
