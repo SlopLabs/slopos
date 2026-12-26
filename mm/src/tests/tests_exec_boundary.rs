@@ -32,7 +32,6 @@ fn settle_teardown() {
             }
         }
     }
-    crate::page_alloc::pcp_drain_all();
 }
 
 /// A page mapped by the old image, carrying a known pattern, must not be

@@ -921,42 +921,6 @@ impl BuddyAllocator {
         }
     }
 
-    /// Drain every CPU's PCP back into the buddy. Shutdown only.
-    pub fn drain_pcp_all(&self) {
-        pcp::for_each_at_shutdown(|_cpu, cache| {
-            let mut batch = [INVALID_PAGE_FRAME; pcp::PCP_BATCH_SIZE as usize];
-            loop {
-                // Scrubbed frames are free frames like any other.
-                while cache.zeroed_count > 0 && (cache.count as usize) < pcp::PCP_CAPACITY {
-                    cache.zeroed_count -= 1;
-                    cache.stack[cache.count as usize] = cache.zeroed[cache.zeroed_count as usize];
-                    cache.zeroed[cache.zeroed_count as usize] = INVALID_PAGE_FRAME;
-                    cache.count += 1;
-                }
-                if cache.count == 0 {
-                    break;
-                }
-                let drained = self.with_locked(|inner, table| {
-                    let mut drained = 0usize;
-                    while drained < pcp::PCP_BATCH_SIZE as usize && cache.count > 0 {
-                        cache.count -= 1;
-                        let frame_num = cache.stack[cache.count as usize];
-                        cache.stack[cache.count as usize] = INVALID_PAGE_FRAME;
-                        batch[drained] = frame_num;
-                        drained += 1;
-                    }
-                    if drained > 0 {
-                        inner.free_batch_from_pcp(table, &batch[..drained]);
-                    }
-                    drained
-                });
-                if drained == 0 {
-                    break;
-                }
-            }
-        });
-    }
-
     /// Raw multi-page entry point — bootstrap escape and policy-flag opt-out.
     /// The result is always zero-scrubbed.
     pub fn alloc_raw(&self, count: u32, flags: u32) -> PhysAddr {

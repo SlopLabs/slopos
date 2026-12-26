@@ -77,58 +77,6 @@ impl<T> CpuLocal<T> {
         }
     }
 
-    /// # Safety
-    /// `cpu_id` must be a valid CPU index (< MAX_CPUS) and the caller must
-    /// guarantee no concurrent mutation of that CPU's slot.
-    #[inline]
-    pub unsafe fn get_for_cpu(&self, cpu_id: usize) -> &T {
-        debug_assert!(cpu_id < MAX_CPUS);
-        // SAFETY: caller certifies cpu_id is in range and no concurrent mutation.
-        unsafe { &(*self.data.get()).get_unchecked(cpu_id).0 }
-    }
-
-    /// Mutable slot access for shutdown-only / single-threaded callers.
-    ///
-    /// # Safety
-    /// `cpu_id` must be < `MAX_CPUS`, and the caller must guarantee that no
-    /// other thread is simultaneously borrowing slot `cpu_id` (typical use:
-    /// shutdown drain, where SMP has already been quiesced).
-    #[inline]
-    #[expect(
-        clippy::mut_from_ref,
-        reason = "the slot's exclusivity is this unsafe fn's documented caller obligation, as with UnsafeCell::get"
-    )]
-    pub unsafe fn get_for_cpu_mut(&self, cpu_id: usize) -> &mut T {
-        debug_assert!(cpu_id < MAX_CPUS);
-        // SAFETY: caller certifies cpu_id is in range and exclusive.
-        unsafe { &mut (*self.data.get()).get_unchecked_mut(cpu_id).0 }
-    }
-
-    /// Visit every CPU's slot exactly once with mutable access.
-    ///
-    /// # Safety
-    /// SMP must be quiesced — typically called only from `boot/shutdown.rs`'s
-    /// drain pass, after the kernel has stopped scheduling and IPIs have
-    /// been disabled. The closure receives one `&mut T` per CPU index in
-    /// `[0, MAX_CPUS)`.
-    pub unsafe fn for_each_mut(&self, mut f: impl FnMut(usize, &mut T)) {
-        for cpu in 0..MAX_CPUS {
-            // SAFETY: caller certifies SMP is quiesced.
-            let slot = unsafe { self.get_for_cpu_mut(cpu) };
-            f(cpu, slot);
-        }
-    }
-
-    /// Safe wrapper around [`Self::for_each_mut`] for **single-threaded drain
-    /// windows**: pre-SMP boot init and post-shutdown drain. The caller's
-    /// contract is identical to `for_each_mut`'s — SMP must be either not yet
-    /// active (early boot) or cooperatively quiesced (shutdown drain).
-    pub fn for_each_mut_at_shutdown(&self, f: impl FnMut(usize, &mut T)) {
-        // SAFETY: caller guarantees the call site is single-threaded, which is
-        // `for_each_mut`'s contract.
-        unsafe { self.for_each_mut(f) };
-    }
-
     /// Mutable slot access for a caller that already holds a `PreemptGuard`.
     /// `cpu` must equal the current CPU — debug-asserted at entry.
     ///

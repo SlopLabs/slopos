@@ -119,11 +119,6 @@ pub fn free_page_frame(phys_addr: PhysAddr) -> bool {
     BUDDY_ALLOCATOR.free_phys(phys_addr)
 }
 
-/// Drain every CPU's PCP cache into the buddy. Shutdown only.
-pub fn pcp_drain_all() {
-    BUDDY_ALLOCATOR.drain_pcp_all();
-}
-
 /// Promote the batch the closing epoch proved safe. Called by
 /// [`crate::mmu::quiesce`] from whichever CPU closes the epoch — so it must
 /// stay O(1).

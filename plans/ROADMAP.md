@@ -43,7 +43,6 @@ Daily use loses a day's work to any of these.
 
 | Work | Size | Why |
 |------|------|-----|
-| The per-CPU page cache's corruption found | M | *(KI, idle page zeroing)* CI panicked in `prezero_idle` on 10-18, 10-20 and 11-12, twice with a cache count past 64, all after the fix in `cb41e890`. The entry's severity is too low |
 | The first-switch FPU save | S | A task switched out before its first restore saves another task's registers (`slopos-ostd/src/task/fpu_owner.rs`) |
 | "Bulk slice copy corrupts" settled | S | `image/src/lib.rs` works around it with a byte loop. Fixed since, or a bug every program can meet |
 | Limits that fit the machine | M | Fixed and never raisable: 4 GiB of address space and 256 descriptors a process; 1024 open files, 128 `AF_UNIX` sockets, 64 memfds and 64 TCP connections (4 a shard) a machine |

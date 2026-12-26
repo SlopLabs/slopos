@@ -24,7 +24,6 @@ fn settle_teardown() {
             }
         }
     }
-    crate::page_alloc::pcp_drain_all();
 }
 
 /// `cpu` is a parameter so a sequence of selections cannot change pools.

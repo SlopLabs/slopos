@@ -78,10 +78,6 @@ pub trait StackRegion: 'static + sealed::Sealed {
     #[doc(hidden)]
     fn _pcp_flush_current();
 
-    /// Drain every CPU's cache back to the global.  Shutdown only.
-    #[doc(hidden)]
-    fn _pcp_drain_all();
-
     #[doc(hidden)]
     fn _pcp_stats(cpu: usize) -> PcpStats;
 

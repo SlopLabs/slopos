@@ -126,20 +126,6 @@ Turning the scheduler off per CPU rather than globally closes the window.
 
 ---
 
-## An idle CPU's page zeroing can fault on `INVALID_PAGE_FRAME`
-
-**Status**: Open (cause not found)
-**Severity**: Medium (a kernel fault; no path a user drives is known to reach it)
-**Component**: `mm/src/page_alloc/buddy.rs:1297-1352` (`prezero_idle`),
-`mm/src/page_alloc/pcp.rs`
-
-Under heavy host load an idle CPU's `prezero_idle` can take
-`INVALID_PAGE_FRAME` from its per-CPU cache and fault zeroing the physical
-address it names. Which path leaves that value where the cache hands out a
-frame is not known.
-
----
-
 ## A package activation's index costs more than its image
 
 **Status**: Open

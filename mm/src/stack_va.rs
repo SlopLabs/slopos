@@ -313,12 +313,6 @@ impl<R: StackRegion, const CAP: usize> PcpArray<R, CAP> {
             spill_count: cache.spill_count.load(Ordering::Relaxed),
         }
     }
-
-    /// Borrow the underlying `CpuLocal` for shutdown-only drain helpers.
-    #[inline]
-    pub fn cpu_local(&self) -> &CpuLocal<PerCpuStackCache<R, CAP>> {
-        &self.inner
-    }
 }
 
 /// Refill the current CPU's cache from the global allocator in one batch.
@@ -417,41 +411,6 @@ pub fn pcp_spill<R: StackRegion, const WORDS: usize, const CAP: usize, const SPI
         alloc.release_batch(&batch[..want]);
     }
     cache.spill_count.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Drain every CPU's cache back to the global allocator.  Shutdown only — no
-/// concurrent PCP activity assumed.
-pub fn pcp_drain_all_impl<
-    R: StackRegion,
-    const WORDS: usize,
-    const CAP: usize,
-    const SPILL: usize,
->(
-    global: &SpinLock<StackVaAllocator<R, WORDS>>,
-    pcp: &PcpArray<R, CAP>,
-) {
-    pcp.cpu_local().for_each_mut_at_shutdown(|_cpu, cache| {
-        while cache.count > 0 {
-            let n = cache.count as usize;
-            let take = SPILL.min(n);
-            let mut batch: [SlotEntry; SPILL] = [SlotEntry {
-                idx: u32::MAX,
-                backed: false,
-            }; SPILL];
-            let start = n - take;
-            for i in 0..take {
-                batch[i] = SlotEntry {
-                    idx: cache.stack_idx[start + i],
-                    backed: cache.stack_backed[start + i],
-                };
-                cache.stack_idx[start + i] = u32::MAX;
-                cache.stack_backed[start + i] = false;
-            }
-            cache.count -= take as u32;
-            let mut alloc = global.lock();
-            alloc.release_batch(&batch[..take]);
-        }
-    });
 }
 
 /// Drain the current CPU's cache.  Test helper: makes global-bitmap state
@@ -600,12 +559,6 @@ pub fn in_use_count<R: StackRegion>() -> u32 {
     R::_in_use_count()
 }
 
-/// Drain every CPU's cache back to the global pool.  Shutdown only.
-#[inline]
-pub fn pcp_drain_all<R: StackRegion>() {
-    R::_pcp_drain_all();
-}
-
 /// Drain the current CPU's cache.  Test helper.
 #[inline]
 pub fn pcp_flush_current<R: StackRegion>() {
@@ -691,15 +644,6 @@ mod kstack {
             >(&GLOBAL, &PCP);
         }
 
-        fn _pcp_drain_all() {
-            pcp_drain_all_impl::<
-                KstackRegion,
-                BITMAP_WORDS,
-                REGION_PCP_CAPACITY,
-                REGION_PCP_SPILL_BATCH,
-            >(&GLOBAL, &PCP);
-        }
-
         fn _pcp_stats(cpu: usize) -> PcpStats {
             PCP.snapshot(cpu)
         }
@@ -771,15 +715,6 @@ mod ustack {
 
         fn _pcp_flush_current() {
             pcp_flush_current_impl::<
-                UstackRegion,
-                BITMAP_WORDS,
-                REGION_PCP_CAPACITY,
-                REGION_PCP_SPILL_BATCH,
-            >(&GLOBAL, &PCP);
-        }
-
-        fn _pcp_drain_all() {
-            pcp_drain_all_impl::<
                 UstackRegion,
                 BITMAP_WORDS,
                 REGION_PCP_CAPACITY,

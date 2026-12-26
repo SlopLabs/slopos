@@ -17,9 +17,7 @@ use slopos_drivers::apic;
 use slopos_drivers::hpet;
 use slopos_kernel_services::kernel_vm_space::activate_post_user_fault;
 use slopos_kernel_services::platform;
-use slopos_mm::page_alloc::{page_allocator_paint_all, pcp_drain_all};
-use slopos_mm::stack_region::KstackRegion;
-use slopos_mm::stack_va::pcp_drain_all as stack_pcp_drain_all;
+use slopos_mm::page_alloc::page_allocator_paint_all;
 use slopos_sched::scheduler::scheduler_shutdown;
 use slopos_sched::task::{stop_kernel_io_tasks, task_shutdown_all};
 
@@ -170,10 +168,6 @@ pub fn kernel_shutdown(reason: &str) -> ! {
     // so leave first or the APs go on watching a CPU that stopped on purpose.
     slopos_ostd::watchdog::leave_watched_set();
     cpu::disable_interrupts();
-
-    // After teardown, so the kernel stacks it just freed are drained too.
-    pcp_drain_all();
-    stack_pcp_drain_all::<KstackRegion>();
 
     scheduler_shutdown();
 

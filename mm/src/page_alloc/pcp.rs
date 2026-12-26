@@ -107,9 +107,3 @@ pub(super) fn total_cached() -> u32 {
     }
     total
 }
-
-/// Iterate every CPU's cache at shutdown; the buddy orchestration holds its
-/// lock and drains each stack through this callback.
-pub(super) fn for_each_at_shutdown(mut f: impl FnMut(usize, &mut PerCpuPageCache)) {
-    PER_CPU_CACHES.for_each_mut_at_shutdown(|cpu, cache| f(cpu, cache));
-}
