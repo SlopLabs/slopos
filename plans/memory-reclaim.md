@@ -31,9 +31,7 @@ machine (an eighth of usable memory, `PinnedBytes`). A `rustc` maps up to
   full share and for an empty allocator alike. An anonymous page would have
   reached reclaim and the OOM killer.
 - **There is no reserve**, and no thread that works ahead.
-- **Pages are lost track of already**, in six places
-  (`KNOWN_ISSUES.md`), and a ring writes into pages it may only read
-  (`CVSS.md`, SLOPOS-2026-0088).
+- **Pages are lost track of already**, in six places (`KNOWN_ISSUES.md`).
 
 ## What the best systems do
 
@@ -208,7 +206,6 @@ reclaim would make each routine.
 
 | What | Change |
 |---|---|
-| SLOPOS-2026-0088 | **First, on its own.** Under the address space's lock, a pin takes only a present leaf that is writable, not copy-on-write, and in no shared file mapping. It brings nothing in: its callers hold the ring's lock |
 | Leaves and jobs | Rule 1. A writeback job is taken under the stripe, in fixed batches from a buffer made at boot. "Nothing to write" and "no memory" are different answers |
 | `write(2)` | One function holds the stripe over the look, the filesystem's write and the copy into the pages present, for as many bytes as the filesystem took. A file mapped only read-only stays clean. A write past the end first zeroes the old last page's tail, which a mapping may have written |
 | Truncate, `O_TRUNC` | One hold of the stripe over all of it. Growing forgets nothing and zeroes the old last page's tail. Shrinking writes back what the new size keeps and stops if that fails, changes the size, and only then forgets the set. A live mapping keeps the pages it has, as today, and one it lacks is now read from the file as it is, or refused past the end. So no leaf has to be found and removed |

@@ -9,21 +9,29 @@
 //! and the owner may write it concurrently, so a `&[u8]`/`&mut [u8]` over the
 //! pages would be instant aliasing UB (framekernel AD-3).
 //!
-//! Only **anonymous** user memory is pinnable; file- and memfd-backed pages
-//! carry a different frame meta and are rejected with
-//! [`PinError::NotAnonymous`].
+//! The kernel writes through a pin, past the page tables, so only a page its
+//! owner may store to is pinnable: a leaf that is writable, not copy-on-write,
+//! and in no shared file mapping, whose frame every reader of the file sees.
 
-use slopos_abi::addr::{PhysAddr, VirtAddr};
+use slopos_abi::addr::VirtAddr;
 use slopos_abi::quota::PinnedBytesAxis;
 use slopos_ostd::KVec;
+use slopos_ostd::mm::KArc;
 use slopos_ostd::mm::frame::AnonymousMeta;
 use slopos_ostd::mm::uframe::{KeepaliveFrames, UFrame, UFrameError};
+use slopos_ostd::mm::vm_space::VmSpace;
 use slopos_ostd::mm::vmcursor::{VmReader, VmWriter};
 use slopos_ostd::process::AccountId;
 use slopos_ostd::process::quota::{Charge, try_charge};
 
+use crate::process_vm::{process_vm_handle, process_vm_with_vm_space_and_area_by_handle};
+use crate::user_mappings::{is_cow, next_leaf_4kb};
+
 const PAGE_SIZE: usize = 4096;
 const PAGE_MASK: u64 = (PAGE_SIZE as u64) - 1;
+
+/// Pages one hold of the per-process lock, taken with interrupts off, checks.
+const PIN_BATCH_PAGES: u64 = 128;
 
 /// Per-buffer pin ceiling: 1 GiB, matching `IORING_REGISTER_BUFFERS`. Bounds
 /// the per-registration page-table walk and the frame `KVec`.
@@ -41,7 +49,9 @@ pub enum PinError {
     NotUserAccessible,
     /// A page in the range has no present leaf (demand-zero not faulted in).
     NotPresent,
-    /// A page is not anonymous memory (file/memfd/ring-backed) — unpinnable.
+    /// A page its owner may not store to: read-only, or still copy-on-write.
+    NotWritable,
+    /// A page is a file's shared one or a ring's — unpinnable.
     NotAnonymous,
     /// Allocating the per-page frame list failed.
     OutOfMemory,
@@ -67,10 +77,28 @@ pub struct PinnedUserBuffer {
     pin_charge: Charge<PinnedBytesAxis>,
 }
 
+/// A reference on the frame at `va`, if the process may store to it as it
+/// stands. The caller holds the per-process lock, so the answer and the
+/// reference are of one moment.
+fn own_page(vm_space: &KArc<VmSpace>, va: VirtAddr) -> Result<UFrame<AnonymousMeta>, PinError> {
+    let next = VirtAddr::new(va.as_u64() + PAGE_SIZE as u64);
+    let Ok(Some((_, pa, leaf))) = next_leaf_4kb(vm_space, va, next) else {
+        return Err(PinError::NotPresent);
+    };
+    if !leaf.user {
+        return Err(PinError::NotUserAccessible);
+    }
+    if !leaf.write || is_cow(&leaf) {
+        return Err(PinError::NotWritable);
+    }
+    UFrame::<AnonymousMeta>::alias_user_paddr(pa).map_err(|_| PinError::NotAnonymous)
+}
+
 impl PinnedUserBuffer {
     /// Pin `[va, va + len)` in `process`'s address space. Every page must be
-    /// present, user-accessible and anonymous; the range is all-or-nothing —
-    /// on a per-page failure the partial `frames` vec drops the refs taken.
+    /// present and its owner's to store to; the range is all-or-nothing — on a
+    /// per-page failure the partial `frames` vec drops the refs taken. Brings
+    /// no page in: its callers hold the ring's lock.
     pub fn pin(
         process: slopos_ostd::process::ProcessId,
         va: u64,
@@ -95,31 +123,34 @@ impl PinnedUserBuffer {
                 .map_err(|_| PinError::OutOfMemory)?,
         );
 
-        let vm_space =
-            crate::process_vm::process_vm_get_vm_space(process).ok_or(PinError::NotPresent)?;
+        let handle = process_vm_handle(process).ok_or(PinError::NotPresent)?;
 
         let base_off = (va & PAGE_MASK) as usize;
         let first_page = va & !PAGE_MASK;
         let n_pages = (base_off + len).div_ceil(PAGE_SIZE);
 
         let mut frames = KVec::with_capacity(n_pages).map_err(|_| PinError::OutOfMemory)?;
+        let end = first_page + (n_pages * PAGE_SIZE) as u64;
         let mut page_va = first_page;
-        for _ in 0..n_pages {
-            let vaddr = VirtAddr::new(page_va);
-            if !crate::user_mappings::is_user_accessible_4kb(&vm_space, vaddr) {
-                return Err(PinError::NotUserAccessible);
-            }
-            let pa = crate::user_mappings::virt_to_phys_4kb(&vm_space, vaddr);
-            if pa.as_u64() == 0 {
-                return Err(PinError::NotPresent);
-            }
-            // Mask off the in-page byte offset `virt_to_phys_4kb` folds in;
-            // a UFrame owns a whole page-aligned frame.
-            let page_pa = pa.as_u64() & !PAGE_MASK;
-            let frame = UFrame::<AnonymousMeta>::alias_user_paddr(PhysAddr::new(page_pa))
-                .map_err(|_| PinError::NotAnonymous)?;
-            frames.push(frame).map_err(|_| PinError::OutOfMemory)?;
-            page_va = page_va.wrapping_add(PAGE_SIZE as u64);
+        while page_va < end {
+            page_va = process_vm_with_vm_space_and_area_by_handle(
+                handle,
+                page_va,
+                |vm_space, _, region_end, region| {
+                    let until = (page_va + PIN_BATCH_PAGES * PAGE_SIZE as u64)
+                        .min(region_end)
+                        .min(end);
+                    if region.is_shared() && region.filemap_ref().is_some() {
+                        return Err(PinError::NotAnonymous);
+                    }
+                    for va in (page_va..until).step_by(PAGE_SIZE) {
+                        let frame = own_page(vm_space, VirtAddr::new(va))?;
+                        frames.push(frame).map_err(|_| PinError::OutOfMemory)?;
+                    }
+                    Ok(until)
+                },
+            )
+            .map_err(|_| PinError::NotPresent)??;
         }
 
         Ok(Self {

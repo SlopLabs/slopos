@@ -9,9 +9,13 @@ use slopos_abi::ring::{
     OP_SEND_ZC, OP_WRITE, RegisterBufRingCmd, SLOPRING_CQE_F_MORE, SLOPRING_CQE_F_NOTIF,
     SLOPRING_SQE_BUFFER_SELECT, SLOPRING_SQE_FIXED_BUFFER, Sqe,
 };
+use slopos_abi::syscall::{MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
 use slopos_abi::unix::SockAddrUn;
 use slopos_rt::{Ring, slopfut};
-use slopos_userland::syscall::{fs, net};
+use slopos_userland::syscall::{fs, memory, net};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 
 /// The process's first ring lands at the mmap-window base, so touching its
 /// mapping here catches a base-page mapping fault.
@@ -445,6 +449,77 @@ fn test_register_fixed_buffers() -> bool {
         return false;
     }
     true
+}
+
+/// A registered buffer is written by the kernel, so its owner must have the
+/// right to: a page it may only read is the file's own, shared by everyone
+/// who maps or reads the file.
+fn test_fixed_buffer_needs_a_page_of_its_own() -> bool {
+    const PATH: &str = "/tmp/ring-pin-test";
+    const FILE: [u8; 4096] = [b'f'; 4096];
+    if std::fs::write(PATH, FILE).is_err() {
+        return false;
+    }
+    let refused = |prot, flags, store: bool| {
+        let Ok(file) = std::fs::File::options().read(true).write(true).open(PATH) else {
+            return None;
+        };
+        let page = memory::mmap(0, 4096, prot, flags, i64::from(file.as_raw_fd()), 0);
+        if page == 0 || page > u64::MAX - 4096 {
+            return None;
+        }
+        let byte = core::ptr::with_exposed_provenance_mut::<u8>(page as usize);
+        // SAFETY: the page is mapped until the `munmap` below, and stored to
+        // only where the mapping allows it.
+        unsafe {
+            byte.read_volatile();
+            if store {
+                byte.write_volatile(b's');
+            }
+        }
+        let refused = !receives_into(page);
+        let _ = memory::munmap(page, 4096);
+        Some(refused)
+    };
+    let (ro, rw) = (PROT_READ, PROT_READ | PROT_WRITE);
+    let seen = [
+        refused(ro, MAP_PRIVATE, false),
+        refused(rw, MAP_PRIVATE, false),
+        refused(rw, MAP_SHARED, false),
+        refused(rw, MAP_PRIVATE, true),
+    ];
+    let kept = std::fs::read(PATH).is_ok_and(|now| now == FILE);
+    let _ = std::fs::remove_file(PATH);
+    let ok = kept && seen == [Some(true), Some(true), Some(true), Some(false)];
+    if !ok {
+        eprintln!("ring: refused {seen:?}, the file kept its bytes: {kept}");
+    }
+    ok
+}
+
+/// Whether bytes sent to a socket could be received into `page` as a
+/// registered buffer.
+fn receives_into(page: u64) -> bool {
+    let (Ok(ring), Ok((mut tx, rx))) = (Ring::setup(8), UnixStream::pair()) else {
+        return false;
+    };
+    let mut ring = ring;
+    let iovecs = [BufIovec {
+        addr: page,
+        len: 64,
+        _pad: 0,
+    }];
+    if ring.register_buffers(&iovecs) != 0 || tx.write_all(b"written by the kernel").is_err() {
+        return false;
+    }
+    let mut sqe = Sqe::ZERO;
+    sqe.opcode = OP_RECVMSG;
+    sqe.fd = rx.as_raw_fd();
+    sqe.flags = SLOPRING_SQE_FIXED_BUFFER;
+    sqe.user_data = 0xFB;
+    ring.push_sqe(&sqe).is_ok()
+        && ring.submit().is_ok()
+        && matches!(ring.poll_completion(), Some(cqe) if cqe.user_data == 0xFB && cqe.res > 0)
 }
 
 /// No user `addr` is supplied, so reaching the socket-layer errno at all proves
@@ -1037,6 +1112,10 @@ const CASES: &[(&str, fn() -> bool)] = &[
     ("openat_close", test_openat_close),
     ("slopfut_openat_close", test_slopfut_openat_close),
     ("register_fixed_buffers", test_register_fixed_buffers),
+    (
+        "fixed_buffer_needs_a_page_of_its_own",
+        test_fixed_buffer_needs_a_page_of_its_own,
+    ),
     ("fixed_send_dispatch", test_fixed_send_dispatch),
     (
         "send_zc_requires_fixed_buffer",

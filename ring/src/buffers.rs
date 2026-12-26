@@ -46,9 +46,10 @@ fn pin_errno(e: PinError) -> Errno {
     match e {
         PinError::OutOfMemory => Errno::ENOMEM,
         PinError::TooLarge | PinError::InvalidRange => Errno::EINVAL,
-        PinError::NotUserAccessible | PinError::NotPresent | PinError::NotAnonymous => {
-            Errno::EFAULT
-        }
+        PinError::NotUserAccessible
+        | PinError::NotPresent
+        | PinError::NotWritable
+        | PinError::NotAnonymous => Errno::EFAULT,
     }
 }
 
@@ -195,7 +196,7 @@ impl BufferRegistry {
     }
 
     /// Pin and register the fixed-buffer set. Rejects a double-register, an
-    /// empty / oversized count, or any non-anonymous / unmapped iovec.
+    /// empty / oversized count, or an iovec the process may not store to.
     pub fn register_fixed(
         &mut self,
         process: slopos_ostd::process::ProcessId,
