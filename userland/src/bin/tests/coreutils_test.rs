@@ -145,6 +145,9 @@ fn text_tools_answer_as_posix_says() -> bool {
         && expect("tail", &["-n", "1", "data"], "gamma:3\n")
         && expect("basename", &["/usr/share/x.txt", ".txt"], "x\n")
         && expect("dirname", &["/usr/share/x.txt"], "/usr/share\n")
+        && expect("printf", &["\\177ELF\\0\\0101"], "\x7fELF\0\x081")
+        && expect("printf", &["%b", "\\0101\\1"], "A\\1")
+        && expect("echo", &["-e", "\\0101"], "A\n")
         && tr_reads_its_standard_input()
 }
 
@@ -156,7 +159,7 @@ fn tr_reads_its_standard_input() -> bool {
         return false;
     };
     let out = match Command::new("/bin/tr")
-        .args(["a-z", "A-Z"])
+        .args(["\\141-z", "A-\\132"])
         .stdin(std::process::Stdio::from(input))
         .output()
     {

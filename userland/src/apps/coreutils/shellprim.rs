@@ -110,9 +110,9 @@ fn hex_digit(byte: u8) -> Option<u32> {
 
 /// Expand the escape at `*at` (the backslash) and leave `*at` past it.
 ///
-/// Octal is `\0NNN` in every context. POSIX lets a format spell it `\NNN`, at
-/// the price of `printf '\0101'` and `printf '%b' '\0101'` disagreeing.
-fn escape_one(bytes: &[u8], at: &mut usize, out: &mut Vec<u8>) {
+/// Octal is POSIX's two spellings: `\NNN` in a `printf` format, where a
+/// leading zero is one of the digits, and `\0NNN` in a `%b` or `echo` argument.
+fn escape_one(bytes: &[u8], at: &mut usize, out: &mut Vec<u8>, format: bool) {
     let mut i = *at + 1;
     let Some(&kind) = bytes.get(i) else {
         out.push(b'\\');
@@ -129,9 +129,9 @@ fn escape_one(bytes: &[u8], at: &mut usize, out: &mut Vec<u8>) {
         b't' => out.push(b'\t'),
         b'v' => out.push(0x0b),
         b'\\' => out.push(b'\\'),
-        b'0' => {
-            let mut value: u32 = 0;
-            let mut taken = 0;
+        b'0'..=b'7' if format || kind == b'0' => {
+            let mut value = (kind - b'0') as u32;
+            let mut taken = usize::from(format);
             while taken < 3 && matches!(bytes.get(i), Some(b'0'..=b'7')) {
                 value = value * 8 + (bytes[i] - b'0') as u32;
                 i += 1;
@@ -169,7 +169,7 @@ fn escape_into(out: &mut Vec<u8>, bytes: &[u8]) {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            escape_one(bytes, &mut i, out);
+            escape_one(bytes, &mut i, out, false);
         } else {
             out.push(bytes[i]);
             i += 1;
@@ -347,7 +347,7 @@ fn printf_pass(
     while i < fmt.len() {
         if fmt[i] == b'\\' {
             scratch.clear();
-            escape_one(fmt, &mut i, &mut scratch);
+            escape_one(fmt, &mut i, &mut scratch, true);
             ctx.out.write(&scratch);
             continue;
         }

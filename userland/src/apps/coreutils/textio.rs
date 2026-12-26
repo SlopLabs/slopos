@@ -861,7 +861,19 @@ fn set_byte(spec: &[u8], at: usize) -> (u8, usize) {
         Some(b'n') => (b'\n', at + 2),
         Some(b't') => (b'\t', at + 2),
         Some(b'r') => (b'\r', at + 2),
-        Some(b'0') => (0, at + 2),
+        Some(b'0'..=b'7') => {
+            let digits = spec[at + 1..]
+                .iter()
+                .take(3)
+                .take_while(|digit| matches!(digit, b'0'..=b'7'));
+            let mut value = 0u32;
+            let mut next = at + 1;
+            for digit in digits {
+                value = value * 8 + u32::from(digit - b'0');
+                next += 1;
+            }
+            (value as u8, next)
+        }
         Some(b'\\') => (b'\\', at + 2),
         Some(&byte) => (byte, at + 2),
         None => (b'\\', at + 1),
