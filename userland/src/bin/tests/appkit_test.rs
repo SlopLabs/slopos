@@ -1,6 +1,7 @@
 use slopos_appkit::embed::Embedded;
 use slopos_appkit::{Node, Size};
 use slopos_chrome_core::clock::WallTime;
+use slopos_chrome_core::crash::LastCrash;
 use slopos_chrome_core::disk::DiskState;
 use slopos_chrome_core::gate::{Checked, Gate};
 use slopos_chrome_core::key::Key;
@@ -122,6 +123,16 @@ fn the_compositor_s_surfaces_read_whole_at_every_width() {
         "clock unset",
         &views::clock_panel::<()>(None),
     ));
+
+    let whole = LastCrash {
+        time: Some(1_793_085_900),
+        build: "4b0fb6ea1912-dirty".into(),
+        record: "/var/log/crash/000003-20261027T072500Z-b.txt".into(),
+        panic: "mm/src/page_alloc.rs:1204: a frame was freed twice ".repeat(6),
+    };
+    for (name, crash) in [("crash", whole), ("crash unknown", LastCrash::default())] {
+        found.extend(audited(name, &views::crashed(&crash)));
+    }
 
     for ending in Ending::ALL {
         found.extend(audited(

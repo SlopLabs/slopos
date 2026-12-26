@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod clock;
+pub mod crash;
 pub mod disk;
 pub mod gate;
 pub mod indicator;

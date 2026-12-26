@@ -57,6 +57,8 @@ use slopos_boot_core::{bli, kernel, layout, limine};
 use slopos_fat_core::{Error as FatError, Volume};
 
 use crate::app_entry::read_bounded;
+use slopos_chrome_core::crash::{self, LastCrash};
+
 use crate::apps::coreutils::time::utc_from_epoch;
 use crate::base_image::sha256;
 use crate::boot_disk::{
@@ -1421,6 +1423,15 @@ fn save_record(name: &str) -> Result<(), String> {
         record_stem(summary.as_ref(), name)
     );
     let saved = write_durably(CRASH_LOG, &file, &text, 0o600)?;
+    let news = LastCrash {
+        time: summary.and_then(|s| s.time),
+        build: summary.map_or("", |s| s.build).into(),
+        record: saved.clone(),
+        panic: summary.map_or("", |s| s.panic).into(),
+    };
+    if let Err(why) = write_durably(crash::DIR, crash::NAME, news.render().as_bytes(), 0o644) {
+        eprintln!("bootctl: {why}");
+    }
     if let Some(slot) = summary.as_ref().and_then(Summary::slot) {
         let crashed = LastBoot {
             crashed: true,

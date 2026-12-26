@@ -7,6 +7,7 @@ macro_rules! log {
 
 mod confirm;
 pub mod consent;
+mod crash_news;
 pub mod decorations;
 mod desktop_prefs;
 mod disk_watch;
@@ -40,6 +41,7 @@ use slopos_abi::net::{
 };
 use slopos_abi::syscall::{POLLERR, POLLHUP, POLLIN};
 use slopos_chrome_core::clock::WallTime;
+use slopos_chrome_core::crash::LastCrash;
 use slopos_chrome_core::disk::DiskState;
 use slopos_chrome_core::menu::{Choice, Ending};
 use slopos_chrome_core::netstate::{
@@ -98,6 +100,7 @@ struct WindowManager {
     disk_watch: Option<disk_watch::DiskWatch>,
     disk: DiskState,
     disk_warning_due: bool,
+    crash: Option<LastCrash>,
 
     /// `None` on the login screen, or when its socket could not be bound.
     protocol: Option<Box<ProtocolBridge>>,
@@ -145,6 +148,7 @@ impl WindowManager {
             false => ProtocolBridge::new().map(Box::new),
         };
         let disk_watch = (!gate.greeter()).then(disk_watch::DiskWatch::start);
+        let crash = (!gate.greeter()).then(crash_news::unread).flatten();
         let (undone_tx, undone) = std::sync::mpsc::channel();
         let prefs = desktop_prefs::DesktopPrefs::load(gate.greeter());
         let mut gate = gate;
@@ -176,6 +180,7 @@ impl WindowManager {
             disk_watch,
             disk: DiskState::Fine,
             disk_warning_due: false,
+            crash,
             protocol,
             protocol_serial: 0,
             protocol_pointer_focus: 0,
@@ -891,6 +896,17 @@ impl WindowManager {
             && let Ok(ending) = wm.undone.try_recv()
         {
             wm.asking.failed(ending);
+        }
+        if wm.asking.take_crash_seen() {
+            wm.crash = None;
+            crash_news::mark_read();
+        }
+        if !wm.asking.active()
+            && !wm.gate.shown()
+            && !wm.behind
+            && let Some(crash) = &wm.crash
+        {
+            wm.asking.crashed(crash.clone());
         }
         if wm.gate.shown() {
             wm.popover.dismiss();

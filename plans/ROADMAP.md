@@ -49,7 +49,6 @@ Daily use loses a day's work to any of these.
 | A gate for what SlopOS's own tools lack | S | A script the guest's build runs may name only programs and options the base or the toolchain has. Seconds, and it would have caught `sort -z` and `od` |
 | One recipe for the long checks, run by hand | S | `test-selfhost`, `test-install`, `test-installer`, a release kernel's boot: on the owner's machine, before a milestone ends and after a change to the toolchain, slibc or the build |
 | A soak, run by hand | M | Parallel builds at the memory ceiling, random kills of QEMU, `e2fsck` after each: the three largest clusters of kernel fixes |
-| The commit in every kernel, base and crash record; a crash shown after the reboot | S | Without it a report from the laptop names no source |
 
 ## 2. A working day on SlopOS
 

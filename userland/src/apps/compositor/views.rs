@@ -8,6 +8,7 @@ use slopos_appkit::{
     PropertyList, Switch, Text, column,
 };
 use slopos_chrome_core::clock::{self, WallTime};
+use slopos_chrome_core::crash::{self, LastCrash};
 use slopos_chrome_core::disk::DiskState;
 use slopos_chrome_core::gate::{Gate, LOG_IN, PEOPLE_SHOWN, SWITCH_USER, Target, UNLOCK};
 use slopos_chrome_core::menu::{
@@ -342,6 +343,26 @@ pub fn confirm_focus_name(asked: &Confirm) -> &'static str {
         Answer::Cancel => CANCEL,
         Answer::Go => asked.ending().verb(),
     }
+}
+
+/// What an earlier boot ended with.
+pub fn crashed(crash: &LastCrash) -> Node<Answer> {
+    Dialog::new(crash::TITLE)
+        .content(column(
+            space::MD,
+            vec![
+                Text::new(crash::DETAIL).wrap().into(),
+                PropertyList::new()
+                    .row(crash::WHEN, crash.when())
+                    .row(crash::VERSION, crash.version())
+                    .row(crash::CAUSE, crash.cause())
+                    .row(crash::REPORT, crash.record.clone())
+                    .into(),
+            ],
+        ))
+        .footer(ButtonRow::new().confirm(Button::new(CLOSE).on_press(Answer::Cancel)))
+        .on_dismiss(Answer::Cancel)
+        .into()
 }
 
 /// What takes the question's place once `ending` did not happen.

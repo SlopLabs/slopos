@@ -53,6 +53,7 @@ use slopos_userland as _;
 use slopos_boot_core::base::BUILD_TAG_PATH;
 use slopos_boot_core::crash::Summary;
 use slopos_boot_core::{layout, variables};
+use slopos_chrome_core::crash::LastCrash;
 use slopos_slibc::test_harness::note;
 use slopos_userland::base_image::{retagged, sha256};
 use slopos_userland::boot_disk::{
@@ -334,6 +335,18 @@ fn panic_collected(status: &str, slot: &str, panic: &str, heading: &str) -> bool
             note(&format!("the crash store still holds records: {other:?}"));
             return false;
         }
+    }
+    // What the desktop shows of it, with the commit it came from.
+    let news = std::fs::read_to_string("/run/last-crash")
+        .ok()
+        .and_then(|text| LastCrash::parse(&text));
+    if !news.as_ref().is_some_and(|news| {
+        news.record == saved
+            && news.panic.ends_with(panic)
+            && news.version() != slopos_chrome_core::crash::UNKNOWN
+    }) {
+        note(&format!("/run/last-crash says {news:?} of {saved}"));
+        return false;
     }
     println!("INSTALL-CRASH-RECORD {saved}");
     true

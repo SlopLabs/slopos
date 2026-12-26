@@ -1,9 +1,11 @@
-//! The question a choice that ends something asks before it acts, or what says
-//! it did not happen; while one is up it takes every key and every press.
+//! The question a choice that ends something asks before it acts, what says it
+//! did not happen, or what an earlier boot ended with; while one is up it
+//! takes every key and every press.
 
 use slopos_abi::InputEvent;
 use slopos_appkit::Rect;
 use slopos_appkit::traits::Role;
+use slopos_chrome_core::crash::LastCrash;
 use slopos_chrome_core::key::Key;
 use slopos_chrome_core::menu::{Answer, CLOSE, Confirm, Ending};
 
@@ -14,6 +16,7 @@ use crate::gfx::{DamageRect, DrawBuffer};
 enum Up {
     Question(Confirm),
     Failed(Ending),
+    Crashed(LastCrash),
 }
 
 pub struct Asking {
@@ -21,6 +24,7 @@ pub struct Asking {
     overlay: Overlay,
     screen: Rect,
     answered: Option<Ending>,
+    crash_seen: bool,
 }
 
 impl Asking {
@@ -30,6 +34,7 @@ impl Asking {
             overlay: Overlay::new(),
             screen: Rect::new(0, 0, 0, 0),
             answered: None,
+            crash_seen: false,
         }
     }
 
@@ -40,6 +45,10 @@ impl Asking {
     /// Say that `ending`, which the person went ahead with, did not happen.
     pub fn failed(&mut self, ending: Ending) {
         self.show(Up::Failed(ending));
+    }
+
+    pub fn crashed(&mut self, crash: LastCrash) {
+        self.show(Up::Crashed(crash));
     }
 
     fn show(&mut self, up: Up) {
@@ -61,6 +70,11 @@ impl Asking {
         self.answered.take()
     }
 
+    /// Whether the person has closed what [`crashed`](Self::crashed) showed.
+    pub fn take_crash_seen(&mut self) -> bool {
+        std::mem::take(&mut self.crash_seen)
+    }
+
     /// What to repaint, the question laid out again on `screen` when it
     /// changed.
     pub fn take_damage(
@@ -74,6 +88,7 @@ impl Asking {
             let (node, focus) = match asked {
                 Up::Question(asked) => (views::confirm(asked), views::confirm_focus_name(asked)),
                 Up::Failed(ending) => (views::failed(*ending), CLOSE),
+                Up::Crashed(crash) => (views::crashed(crash), CLOSE),
             };
             self.overlay
                 .show(&node, screen, pointer, Some((Role::Button, focus)));
@@ -87,8 +102,10 @@ impl Asking {
             return;
         };
         self.overlay.hide();
-        if let (Up::Question(asked), Answer::Go) = (asked, answer) {
-            self.answered = Some(asked.ending());
+        match (asked, answer) {
+            (Up::Question(asked), Answer::Go) => self.answered = Some(asked.ending()),
+            (Up::Crashed(_), _) => self.crash_seen = true,
+            _ => {}
         }
     }
 
@@ -107,7 +124,7 @@ impl Asking {
                 }
                 answer
             }
-            Up::Failed(_) => {
+            Up::Failed(_) | Up::Crashed(_) => {
                 matches!(key, Key::Press | Key::Dismiss | Key::Text(' ')).then_some(Answer::Cancel)
             }
         });
