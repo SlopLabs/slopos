@@ -48,6 +48,8 @@ pub struct Tcb {
     pub locale: crate::locale::object::locale_t,
     /// This thread's allocator heap; null until its first allocation.
     pub heap: *mut crate::mem::heap::Heap,
+    /// The next detached thread; see [`super::join`].
+    pub detached_next: *mut Tcb,
 }
 
 unsafe impl Send for Tcb {}
@@ -77,6 +79,7 @@ impl Tcb {
             tls_block: ptr::null_mut(),
             locale: ptr::null_mut(),
             heap: ptr::null_mut(),
+            detached_next: ptr::null_mut(),
         }
     }
 

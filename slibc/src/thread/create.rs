@@ -123,6 +123,8 @@ pub unsafe extern "C" fn pthread_create(
         THREAD_STACK_GUARD_SIZE
     };
 
+    super::join::reap_detached();
+
     // The guard page is part of the mapping, and `stack_size` in the TCB is the
     // whole mapping, so the teardown `munmap` still covers it.
     let mapped_size = stack_size + guard_size;
@@ -189,6 +191,9 @@ pub unsafe extern "C" fn pthread_create(
 
     if !thread.is_null() {
         *thread = tcb_ptr as pthread_t;
+    }
+    if detach {
+        super::join::list_detached(tcb_ptr);
     }
     0
 }

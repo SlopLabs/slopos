@@ -303,6 +303,61 @@ fn a_requested_thread_stack_size_reaches_the_thread() -> bool {
     true
 }
 
+/// A thread nobody joins gives its stack back once it exits. rustc drops the
+/// handle of two threads a codegen unit, so a leaked stack each spends the
+/// address space of one compile.
+fn a_detached_thread_gives_its_stack_back() -> bool {
+    use std::sync::mpsc;
+
+    // 32 GiB in all, past any per-process ceiling.
+    const STACK: usize = 64 * 1024 * 1024;
+    const THREADS: usize = 512;
+
+    extern "C" fn nothing(_: *mut u8) -> *mut u8 {
+        ptr::null_mut()
+    }
+
+    let (tx, rx) = mpsc::channel();
+    for n in 0..THREADS {
+        let tx = tx.clone();
+        // Dropping the handle detaches the thread while it still runs.
+        let spawned = thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || tx.send(()));
+        if let Err(e) = spawned {
+            eprintln!("libc_abi_test: detached thread {n} was refused: {e}");
+            return false;
+        }
+        if rx.recv().is_err() {
+            eprintln!("libc_abi_test: detached thread {n} never ran");
+            return false;
+        }
+    }
+
+    let mut attr: pthread_attr_t = unsafe { mem::zeroed() };
+    unsafe {
+        slopos_slibc::thread::pthread_attr_init(&mut attr);
+        slopos_slibc::thread::pthread_attr_setstacksize(&mut attr, STACK);
+        slopos_slibc::thread::pthread_attr_setdetachstate(
+            &mut attr,
+            slopos_slibc::thread::PTHREAD_CREATE_DETACHED,
+        );
+    }
+    for n in 0..THREADS {
+        let mut id = 0;
+        let rc = unsafe {
+            slopos_slibc::thread::pthread_create(&mut id, &attr, nothing, ptr::null_mut())
+        };
+        if rc != 0 {
+            eprintln!("libc_abi_test: thread {n} created detached was refused: {rc}");
+            return false;
+        }
+        // Nothing waits for one, so let it leave the processor.
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
 /// POSIX's default `guardsize` is one page, and slibc's `pthread_create` reads
 /// a zero on an attr that carries a stack size as a deliberate
 /// `pthread_attr_setguardsize(attr, 0)` — so an `init` that lost the default
@@ -2102,6 +2157,10 @@ const CASES: &[(&str, fn() -> bool)] = &[
     (
         "std_mutex_and_condvar_carry_real_threads",
         std_mutex_and_condvar_carry_real_threads,
+    ),
+    (
+        "a_detached_thread_gives_its_stack_back",
+        a_detached_thread_gives_its_stack_back,
     ),
     (
         "a_requested_thread_stack_size_reaches_the_thread",
