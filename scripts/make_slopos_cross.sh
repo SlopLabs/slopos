@@ -151,6 +151,9 @@ while [ "\$remaining" -gt 0 ]; do
     fi
     case "\$arg" in
         --target=*) continue ;;
+        # meson 1.13 writes it when a cross build leaves no path to name; the
+        # linker would take the next argument for the path.
+        -Wl,-rpath,) continue ;;
         -target)
             drop=1
             continue
