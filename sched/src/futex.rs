@@ -139,13 +139,27 @@ fn parked_futex_bitset(node: NonNull<crate::task_struct::Task>) -> u32 {
     placement::with_parked_node(node, |task| task.futex_bitset.load(Ordering::Relaxed))
 }
 
-/// Read the futex word without ever blocking: `copy_from_user`, not a raw
-/// load, because it opens the kernel's sole AC window, without which the
-/// access faults under CR4.SMAP. A demand fault must fail rather than sleep.
+/// Read the futex word: `copy_from_user`, not a raw load, because it opens the
+/// kernel's sole AC window, without which the access faults under CR4.SMAP.
+/// Under a bucket's lock it never blocks, and answers `None` for a page that
+/// would have to be waited for: [`fault_futex_word_in`].
 fn read_futex_word(uaddr: u64) -> Option<u32> {
     UserPtr::<u32>::try_new(uaddr)
         .ok()
         .and_then(|p| slopos_mm::user_copy::copy_from_user::<u32>(p).ok())
+}
+
+/// Times a futex word that keeps going away is brought in before the call
+/// gives up on it.
+const FUTEX_FAULT_ROUNDS: u32 = 64;
+
+/// Bring in a word [`read_futex_word`] could not read under a bucket's lock,
+/// where a page still in its file, or one no frame was free for, may not be
+/// waited for. Blocks, so no bucket is held. `false` for a word that is not
+/// there at all.
+fn fault_futex_word_in(uaddr: u64, rounds: &mut u32) -> bool {
+    *rounds += 1;
+    *rounds <= FUTEX_FAULT_ROUNDS && read_futex_word(uaddr).is_some()
 }
 
 /// FUTEX_WAIT: atomically check that `*uaddr == expected` and block the
@@ -183,6 +197,7 @@ pub fn futex_wait(
     };
     let current = current_guard.as_ptr();
     let bucket_idx = key.bucket();
+    let mut fault_rounds = 0;
 
     loop {
         // The bucket lock covers the read+compare of `*uaddr`, the enqueue and
@@ -193,6 +208,10 @@ pub fn futex_wait(
             let bucket = FUTEX_TABLE[bucket_idx].lock();
 
             let Some(current_val) = read_futex_word(uaddr) else {
+                drop(bucket);
+                if fault_futex_word_in(uaddr, &mut fault_rounds) {
+                    continue;
+                }
                 return slopos_abi::syscall::ERRNO_EFAULT as i64;
             };
             if current_val != expected {
@@ -373,25 +392,15 @@ pub fn futex_requeue(
         expected,
     };
 
-    if src_idx == dst_idx {
-        let bucket = FUTEX_TABLE[src_idx].lock();
-        return op.run(&bucket, &bucket);
+    let mut fault_rounds = 0;
+    loop {
+        if let Some(moved) = op.attempt(src_idx) {
+            return moved;
+        }
+        if !fault_futex_word_in(uaddr, &mut fault_rounds) {
+            return slopos_abi::syscall::ERRNO_EFAULT as i64;
+        }
     }
-
-    let src_first = src_idx < dst_idx;
-    let (low, high) = if src_first {
-        (src_idx, dst_idx)
-    } else {
-        (dst_idx, src_idx)
-    };
-    let outer = FUTEX_TABLE[low].lock_nested(0);
-    let inner = FUTEX_TABLE[high].lock_nested(1);
-    let (src_bucket, dst_bucket) = if src_first {
-        (&*outer, &*inner)
-    } else {
-        (&*inner, &*outer)
-    };
-    op.run(src_bucket, dst_bucket)
 }
 
 struct Requeue {
@@ -405,14 +414,36 @@ struct Requeue {
 }
 
 impl Requeue {
-    fn run(&self, src: &FutexBucket, dst: &FutexBucket) -> i64 {
-        if let Some(want) = self.expected {
-            let Some(actual) = read_futex_word(self.uaddr) else {
-                return slopos_abi::syscall::ERRNO_EFAULT as i64;
-            };
-            if actual != want {
-                return slopos_abi::syscall::ERRNO_EAGAIN as i64;
-            }
+    /// One go under the locks of both buckets; `None`, with nothing done, when
+    /// the word to compare could not be read there.
+    fn attempt(&self, src_idx: usize) -> Option<i64> {
+        let dst_idx = self.dst_idx;
+        if src_idx == dst_idx {
+            let bucket = FUTEX_TABLE[src_idx].lock();
+            return self.run(&bucket, &bucket);
+        }
+
+        let src_first = src_idx < dst_idx;
+        let (low, high) = if src_first {
+            (src_idx, dst_idx)
+        } else {
+            (dst_idx, src_idx)
+        };
+        let outer = FUTEX_TABLE[low].lock_nested(0);
+        let inner = FUTEX_TABLE[high].lock_nested(1);
+        let (src_bucket, dst_bucket) = if src_first {
+            (&*outer, &*inner)
+        } else {
+            (&*inner, &*outer)
+        };
+        self.run(src_bucket, dst_bucket)
+    }
+
+    fn run(&self, src: &FutexBucket, dst: &FutexBucket) -> Option<i64> {
+        if let Some(want) = self.expected
+            && read_futex_word(self.uaddr)? != want
+        {
+            return Some(slopos_abi::syscall::ERRNO_EAGAIN as i64);
         }
 
         let woken = wake_matching(src, self.src, self.max_wake, FUTEX_BITSET_MATCH_ANY);
@@ -440,7 +471,7 @@ impl Requeue {
             requeued += 1;
         }
 
-        (woken + requeued) as i64
+        Some((woken + requeued) as i64)
     }
 }
 

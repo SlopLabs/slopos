@@ -1,8 +1,12 @@
 use slopos_userland as _;
 
+use slopos_abi::Errno;
 use slopos_abi::fs::{MNT_DETACH, O_RDONLY, O_RDWR};
 use slopos_abi::syscall::posix::{MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
-use slopos_abi::syscall::{BOOT_FLAG_ROOT_PERSISTENT, MS_SYNC, UserSysInfo};
+use slopos_abi::syscall::{
+    BOOT_FLAG_ROOT_PERSISTENT, FUTEX_CMP_REQUEUE, FUTEX_PRIVATE_FLAG, FUTEX_WAIT, MS_SYNC,
+    SYSCALL_FUTEX, UserSysInfo,
+};
 use slopos_userland::syscall::fs as fs_syscall;
 use slopos_userland::syscall::memory;
 use std::ffi::c_char;
@@ -802,6 +806,39 @@ fn map_file(file: &File, len: usize, prot: u64) -> Option<u64> {
     (base != 0 && base as i64 > 0).then_some(base)
 }
 
+/// A futex word in a mapped file is compared, not refused, though its page is
+/// still only in the file.
+fn a_futex_word_is_read_from_its_file() -> bool {
+    let Some(map) = Mapped::new("mmap-futex", &[7u8; 2 * PAGE], 2, PROT_READ) else {
+        return false;
+    };
+    let futex = |page: usize, op: u64| {
+        // SAFETY: both words lie in the live mapping; the timeout, or count of
+        // waiters to move, is 0.
+        unsafe {
+            slopos_slibc::pal::raw::syscall6(
+                SYSCALL_FUTEX,
+                map.base + (page * PAGE) as u64,
+                op | FUTEX_PRIVATE_FLAG,
+                1,
+                0,
+                map.base,
+                1,
+            )
+        }
+    };
+    let got = (
+        futex(0, FUTEX_WAIT) as i64,
+        futex(1, FUTEX_CMP_REQUEUE) as i64,
+    );
+    let differs = i64::from(Errno::EAGAIN.raw());
+    if got != (differs, differs) {
+        println!("MMAP: a futex word not yet read in answered {got:?}");
+        return false;
+    }
+    true
+}
+
 /// What a mapping stored stays through a change of the file's length that
 /// keeps it, whichever way the length goes.
 fn a_truncate_keeps_the_stores_it_does_not_cut() -> bool {
@@ -1091,6 +1128,10 @@ fn main() {
         (
             "truncate_under_a_mapping_stays_truncated",
             truncate_under_a_mapping_stays_truncated,
+        ),
+        (
+            "a_futex_word_is_read_from_its_file",
+            a_futex_word_is_read_from_its_file,
         ),
         (
             "a_truncate_keeps_the_stores_it_does_not_cut",
