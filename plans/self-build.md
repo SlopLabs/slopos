@@ -29,9 +29,9 @@ A SlopOS machine with the toolchain has `rustc`, `cargo`, `clang`, `ld.lld`,
 `go`, `perl`, `make`, `meson`, `xorriso` or `mtools`.
 
 The docs put a compiler build at tens of gigabytes of disk and hours of CPU.
-One process may pin an eighth of memory for the files it maps, and a link
-past that dies (`KNOWN_ISSUES.md`); the debug tests kernel's link already
-needs a 6 GiB machine.
+A link's output is written pages, which stay in memory until they are unmapped:
+an eighth of memory for one process (`memory-reclaim.md`, phase 5). The debug
+tests kernel links in 4 GiB; a debug LLVM library will not.
 
 ## Questions
 

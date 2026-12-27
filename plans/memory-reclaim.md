@@ -4,9 +4,10 @@ A file page is something the machine lends: taken back when memory is short,
 read again when it is touched. That holds for clean pages, up to a quarter of
 memory. This plan lets them fill what is free, and gives written pages back too.
 
-It is done when a debug link of the tests kernel finishes in a 4 GiB guest,
-when no fixed share bounds clean file pages, and when a machine whose working
-set does not fit ends one process within ten seconds instead of stalling.
+It is done when no fixed share bounds clean file pages and when a written page
+can be given back once the disk has it. Already so: the tests kernel's debug
+link finishes in a 4 GiB guest, and a machine whose working set does not fit
+ends one process within ten seconds instead of stalling.
 
 ## What happens today
 

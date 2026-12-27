@@ -91,23 +91,33 @@ spinning past a threshold; and record the owning CPU on the task so
 
 ---
 
-## A link larger than an eighth of memory dies on a refused file-page fault
+## Text typed at `priv -s` right after its prompt can go missing
 
 **Status**: Open
-**Severity**: Medium (the debug tests kernel does not link in a 4G guest)
-**Component**: the file map's per-process pin share (`commit ledger` boot step,
-`PinnedBytes`), `mm/src/page_fault.rs`
+**Severity**: Low (a line has to be typed again; one test fails with it)
+**Component**: not known: `priv`'s terminal relay (`userland/src/privd.rs`), the
+shell's input (`userland/src/apps/shell/input.rs`) or `drivers/src/tty`
 
-A clean file page a process has mapped stays pinned until it is unmapped, so
-the file map's per-process share — an eighth of usable memory — bounds what one
-process may map. The debug tests kernel's link exceeds 4 GiB's share:
-`pinnedbytes` peaks at exactly the cap, and `rust-lld` takes a refused
-file-page fault and dies. The self-hosting checks and `just boot` run at 6G for
-that reason. Reclaiming clean mapped pages under pressure lifts the bound
-(`memory-reclaim.md`). The
-filesystem it was writing also went read-only when this was found; a memory
-shortage, a kill and a failed read no longer do that, but the link has not been
-run at 4G since.
+`utest_priv`'s `priv_s_at_a_terminal_hands_its_power_on` waits for the root
+prompt, types a command and once saw nothing of it for 60 seconds, in one of
+seven full suites on a host held to five cores. The other suites passed. To
+look at first: what happens to input that arrives between the prompt and the
+shell's switch to raw mode, and in the relay between its two terminals.
+
+---
+
+## `utest_package` failed once and has not since
+
+**Status**: Open
+**Severity**: Low (a test; the cause is not known)
+**Component**: `userland/src/bin/tests/package_test.rs`
+
+One failure in the suite `test-selfhost` runs on the kernel the guest built,
+after 22.7 s where 14 is usual; the failed case was not in the log that was
+kept. More than thirty runs since passed, most of them on that same kernel.
+`core/src/exec/utest.rs` then read a test's exit before it could be collected,
+which can fail any test and is mended; whether that was it is not known.
+`test-selfhost` keeps only the end of a failed test's log from its last step.
 
 ---
 

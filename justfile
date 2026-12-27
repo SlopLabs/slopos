@@ -80,9 +80,8 @@ selfhost_stage        := build_dir / "selfhost-stage"
 ladder_sshd           := build_dir / "ladder-sshd"
 # Outside the root, so `just reset root` keeps what the guest pushed.
 guest_push_repo       := fs_image_dir / "guest-push.git"
-# A compiler session: the `core` compile peaks at 1.15 GiB anonymous, and the
-# file map's per-process cap is usable memory / 8, which the debug tests
-# kernel's link exceeds at 4G (126394 pages against 124720).
+# A compiler session: the `core` compile peaks at 1.15 GiB anonymous, and what
+# is left caches files. `test-selfhost` holds the build to 4G.
 dev_qemu_mem          := env("DEV_QEMU_MEM", "6G")
 # The toolchain's execs and forks hold interrupts masked for seconds under TCG,
 # which runs that work far slower than the timer; at the default threshold each
@@ -1261,7 +1260,7 @@ test-selfhost: (_host "test-selfhost") (_need "test-selfhost") _build-run-tests
     rc=0
     push="$PWD/{{build_dir}}/selfhost-push.git"
     rm -rf "$push"
-    GIT_PUSH_REPO="$push" QEMU_MEM="${QEMU_MEM:-{{dev_qemu_mem}}}" \
+    GIT_PUSH_REPO="$push" QEMU_MEM="${QEMU_MEM:-4G}" \
         {{build_dir}}/run_tests --no-build --iso "{{iso_tests}}" --fs-image "{{fs_image_selfhost}}" \
         --timeout-secs "${SELFHOST_TIMEOUT_SECS:-28800}" --silence-secs 0 --raw --no-color > {{build_dir}}/selfhost.log 2>&1 || rc=$?
     tail -n 30 {{build_dir}}/selfhost.log
