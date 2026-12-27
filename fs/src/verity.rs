@@ -707,6 +707,8 @@ fn load_bitmap(
     let offset = device.capacity() - HEADER_SIZE - header.bitmap_bytes();
 
     let mut bits = AttestBits::zeroed(len)?;
+    // What the medium says is no longer so.
+    let mut stale = trust == AttestTrust::NoneThisBoot;
     if trust == AttestTrust::NoneThisBoot {
         klog_info!("verity: image not marked clean — no block is attested this boot");
     } else {
@@ -724,6 +726,7 @@ fn load_bitmap(
             // not refuse the mount.
             klog_info!("verity: attested bitmap CRC mismatch — no block is attested this boot");
             bits.fill_zero();
+            stale = true;
         }
     }
 
@@ -744,6 +747,9 @@ fn load_bitmap(
         EXT4_SUPERBLOCK_LEN,
         header.block_size as u64,
     );
-    map.dirty.store(false, Ordering::Release);
+    // A checkpoint owes the medium an emptied bitmap even if nothing is written
+    // meanwhile: the volume is marked clean after it, and what it still
+    // attests there would be trusted again.
+    map.dirty.store(stale, Ordering::Release);
     Ok(map)
 }

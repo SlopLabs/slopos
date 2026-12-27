@@ -467,9 +467,23 @@ pub fn test_verity_rw_unclean_image_attests_nothing() -> TestResult {
         Ok(n) => return fail!("an unclean image must attest nothing, got {}", n),
         Err(r) => return r,
     }
-    match read_block(&*device, 4) {
-        Ok(()) => TestResult::Pass,
-        Err(e) => fail!("an unclean image must verify nothing, got {:?}", e),
+    if let Err(e) = read_block(&*device, 4) {
+        return fail!("an unclean image must verify nothing, got {:?}", e);
+    }
+    // Marked clean after a checkpoint, with nothing written meanwhile: what the
+    // medium still attested must not come back.
+    if device.checkpoint().is_err() {
+        return fail!("the checkpoint was refused");
+    }
+    drop(device);
+    let (_, status) = match mount(&image, AttestTrust::Persisted) {
+        Ok(v) => v,
+        Err(e) => return fail!("the image must mount again, got {:?}", e),
+    };
+    match attested_of(status) {
+        Ok(0) => TestResult::Pass,
+        Ok(n) => fail!("{} blocks are attested again after a checkpoint", n),
+        Err(r) => r,
     }
 }
 
