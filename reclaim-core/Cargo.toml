@@ -1,0 +1,14 @@
+[package]
+name = "slopos-reclaim-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Which file page goes when memory is short, and when it is out: page ages, eviction stamps and the thrashing tests as arithmetic, host-testable"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["rlib"]
+doctest = false

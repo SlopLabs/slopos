@@ -42,6 +42,7 @@ members = [
   "usb-core",
   "hid-core",
   "cpufreq-core",
+  "reclaim-core",
   "ext4-core",
   "tls-core",
   "http-core",

@@ -592,6 +592,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "slopos-reclaim-core"
+version = "0.1.0"
+
+[[package]]
 name = "slopos-remote-core"
 version = "0.1.0"
 dependencies = [
