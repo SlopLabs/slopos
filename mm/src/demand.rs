@@ -16,8 +16,8 @@ use crate::paging_defs::PAGE_SIZE_4KB;
 use crate::process_vm;
 use crate::tlb;
 use crate::user_mappings::{
-    cow_marked, map_4kb_user, map_each_4kb_user, present_mask_4kb, virt_to_phys_4kb,
-    wait_vm_space_exclusive,
+    SOFTWARE_SET_PAGE, cow_marked, map_4kb_user, map_each_4kb_user, present_mask_4kb,
+    virt_to_phys_4kb, wait_vm_space_exclusive,
 };
 use crate::vma_region::{Commit, FileMapRef, RegionPurpose, VmaMap, VmaRegion};
 
@@ -348,7 +348,8 @@ pub fn fault_around_first(page_index: u64) -> u64 {
 /// it read-only and COW-marked: its first store copies it, which is the only
 /// point at which a private mapping needs a page of its own.
 fn set_frame_property(region: &VmaRegion, private: bool) -> PageProperty {
-    let prop = region.page_property();
+    let mut prop = region.page_property();
+    prop.software |= SOFTWARE_SET_PAGE;
     if private { cow_marked(prop) } else { prop }
 }
 

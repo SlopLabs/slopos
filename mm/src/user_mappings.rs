@@ -17,7 +17,7 @@ use slopos_ostd::mm::page_property::PageProperty;
 use slopos_ostd::mm::page_size::Size4Kb;
 use slopos_ostd::mm::page_table::PageTableLevel;
 use slopos_ostd::mm::uframe::{AnyUFrameMeta, UFrame};
-use slopos_ostd::mm::vm_space::{MapError, VmSpace};
+use slopos_ostd::mm::vm_space::{LeafAge, MapError, VmSpace};
 
 use crate::paging_defs::PAGE_SIZE_4KB;
 
@@ -30,7 +30,16 @@ const VM_SPACE_MUT_SPINS: usize = 1_000_000;
 /// and shared until the write fault that copies it.
 pub const SOFTWARE_COW: u8 = 0b001;
 
-const _: () = assert!(SOFTWARE_COW & PageProperty::SOFTWARE_NO_FRAME_REF == 0);
+/// The [`PageProperty::software`] bit marking a leaf that maps a page set's
+/// frame, which can be taken away and read from its file again. A fork copies
+/// it; a copy-on-write break drops it, whichever frame the leaf ends up with:
+/// what the process stores from then on is nowhere else.
+pub const SOFTWARE_SET_PAGE: u8 = 0b100;
+
+const _: () = assert!(
+    (SOFTWARE_COW | SOFTWARE_SET_PAGE) & PageProperty::SOFTWARE_NO_FRAME_REF == 0
+        && SOFTWARE_COW & SOFTWARE_SET_PAGE == 0
+);
 
 /// Whether `prop` marks a copy-on-write leaf.
 #[inline]
@@ -365,7 +374,7 @@ pub fn resolve_cow_4kb(vm_space: &mut KArc<VmSpace>, va: VirtAddr) -> Result<boo
     if cur.paddr.is_some() && cur.level == PageTableLevel::One {
         let mut prop = cur.property;
         prop.write = true;
-        prop.software &= !SOFTWARE_COW;
+        prop.software &= !(SOFTWARE_COW | SOFTWARE_SET_PAGE);
         cursor.protect::<Size4Kb>(prop)?;
         Ok(true)
     } else {
@@ -487,6 +496,45 @@ pub fn visit_mark_cow_4kb(
             ControlFlow::Break(()) => ControlFlow::Break(()),
         }
     })
+}
+
+/// Mark the 4 KiB leaf at `va` used, as the access that is about to happen will.
+pub fn mark_used_4kb(vm_space: &mut KArc<VmSpace>, va: VirtAddr) -> Result<bool, MapError> {
+    let vs = vm_space_get_mut(vm_space)?;
+    let end = VirtAddr::new(va.as_u64() + PAGE_SIZE_4KB);
+    vs.cursor_mut(va..end)?.mark_used()
+}
+
+/// Offer every leaf of `[start, end)` that maps a page set's frame read-only to
+/// `look`, with whether it was used since the last look, and do what it answers;
+/// a leaf taken goes to `taken` with the use it had to the end. A leaf the
+/// process may store through is never offered: a store goes to the frame, and
+/// nothing would tell the set.
+///
+/// A taken frame is gone from this CPU's TLB only.
+pub fn age_set_pages_4kb(
+    vm_space: &mut KArc<VmSpace>,
+    start: VirtAddr,
+    end: VirtAddr,
+    mut look: impl FnMut(VirtAddr, PhysAddr, bool) -> LeafAge,
+    taken: impl FnMut(VirtAddr, bool, UFrame<AnonymousMeta>),
+) -> Result<(), MapError> {
+    let Some((first, _, _)) = next_leaf_4kb(vm_space, start, end)? else {
+        return Ok(());
+    };
+    let vs = vm_space_get_mut(vm_space)?;
+    let mut cursor = vs.cursor_mut(first..end)?;
+    cursor.age_present(
+        |entry, used| match entry.paddr {
+            Some(paddr)
+                if entry.property.software & SOFTWARE_SET_PAGE != 0 && !entry.property.write =>
+            {
+                look(entry.vaddr, paddr, used)
+            }
+            _ => LeafAge::Keep,
+        },
+        taken,
+    )
 }
 
 /// Which 4 KiB pages of `[start, end)` hold a present leaf, as bit `i` for

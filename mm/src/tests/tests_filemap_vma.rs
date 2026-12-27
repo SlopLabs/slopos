@@ -335,6 +335,96 @@ fn leaf_property(vm: &ProcessVmGuard, va: u64) -> Option<PageProperty> {
     .flatten()
 }
 
+/// Ageing sees whether a set's page was used, and can take it from a process
+/// that only reads it; the next fault maps it again. A page the process made
+/// its own by a store is never offered.
+pub fn test_ageing_takes_only_what_the_file_can_give_back() -> TestResult {
+    use crate::user_mappings::{age_set_pages_4kb, mark_used_4kb};
+    use slopos_ostd::mm::vm_space::LeafAge;
+
+    let Some(pages) = claim_pages() else {
+        return fail!("claim the backing pages");
+    };
+    let _swap = OpsSwap::install(pages);
+    let Some(vm) = ProcessVmGuard::new() else {
+        drop_pages(pages);
+        return fail!("create VM");
+    };
+    let va = process_vm_mmap_file(
+        vm.process,
+        0,
+        LENGTH,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE,
+        MAP,
+        0,
+        true,
+    );
+    let second = va + 4096;
+    let faulted = (
+        vm.handle_file_fault(va, 0x04).is_ok(),
+        vm.handle_file_fault(second, 0x04).is_ok(),
+    );
+    let broken = packed_handle(&vm)
+        .map(|packed| crate::page_fault::try_resolve_user_fault(second, 0x07, packed, 1));
+
+    let age = |answer: LeafAge| {
+        let mut offered = (0u32, false);
+        let mut took = None;
+        let outcome = crate::process_vm::process_vm_with_vm_space(vm.process, |vs| {
+            age_set_pages_4kb(
+                vs,
+                VirtAddr::new(va),
+                VirtAddr::new(va + LENGTH),
+                |at, _, used| {
+                    offered = (offered.0 + 1, used && at.as_u64() == va);
+                    answer
+                },
+                |at, _, frame| took = Some((at.as_u64(), frame.paddr())),
+            )
+        });
+        (outcome == Some(Ok(())), offered, took)
+    };
+    let _ = crate::process_vm::process_vm_with_vm_space(vm.process, |vs| {
+        mark_used_4kb(vs, VirtAddr::new(va))
+    });
+    let used = age(LeafAge::Rest);
+    let rested = age(LeafAge::Keep);
+    let taken = age(LeafAge::Take);
+    crate::tlb::flush_all();
+    let gone = vm.virt_to_phys(va).is_null();
+    let refs = reference_count_at(pages.0);
+    let again = vm.handle_file_fault(va, 0x04).is_ok() && vm.virt_to_phys(va) == pages.0;
+    let _ = process_vm_munmap(vm.process, va, LENGTH);
+    drop_pages(pages);
+
+    assert_test!(faulted == (true, true), "the read faults failed");
+    assert_test!(
+        broken == Some(crate::page_fault::FaultOutcome::Resolved),
+        "the store was not resolved: {:?}",
+        broken
+    );
+    assert_test!(used == (true, (1, true), None), "first look: {:?}", used);
+    assert_test!(
+        rested == (true, (1, false), None),
+        "second look: {:?}",
+        rested
+    );
+    assert_test!(
+        taken == (true, (1, false), Some((va, pages.0))),
+        "the unused page was not taken: {:?}",
+        taken
+    );
+    assert_test!(gone && refs == 1, "left mapped, or {} refs", refs);
+    assert_test!(again, "the page did not come back");
+    pass!()
+}
+
+slopos_testing::stest!(
+    name = test_ageing_takes_only_what_the_file_can_give_back,
+    suite = filemap_vma
+);
+
 /// A file fault whose page tables find no frame is out of memory, and leaves
 /// no reference on the page it could not map.
 pub fn test_file_fault_without_a_table_frame_is_a_shortage() -> TestResult {

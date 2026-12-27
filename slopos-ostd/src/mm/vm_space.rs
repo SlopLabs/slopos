@@ -145,6 +145,16 @@ pub struct CursorEntry {
     pub level: PageTableLevel,
 }
 
+/// What [`CursorMut::age_present`] does with a leaf it offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafAge {
+    Keep,
+    /// Clear the Accessed bit, so the next look tells whether it was used since.
+    Rest,
+    /// Unmap it and hand its frame over.
+    Take,
+}
+
 static KERNEL_MASTER_PML4: AtomicU64 = AtomicU64::new(KERNEL_MASTER_UNINIT);
 const KERNEL_MASTER_UNINIT: u64 = u64::MAX;
 
@@ -1152,27 +1162,28 @@ impl<'a> CursorMut<'a> {
         if !pte.is_present() {
             return Ok(None);
         }
-        self.take_leaf::<S, M>(pte, None)
+        self.take_leaf::<S, M>(pte, None).map(|(_, frame)| frame)
     }
 
     /// Clear the present leaf `pte`, which maps the cursor's vaddr at size
-    /// `S`, and reclaim the reference `map` leaked into it. `Ok(None)` for a
-    /// `map_io` leaf, which holds none.
+    /// `S`, and reclaim the reference `map` leaked into it, beside the flags it
+    /// held to the last. No frame for a `map_io` leaf, which holds none.
     fn take_leaf<S: PageSize, M: AnyFrameMeta>(
         &mut self,
         pte: Pte,
         range: Option<&mut RangeInvalidation>,
-    ) -> Result<Option<Frame<M>>, MapError> {
+    ) -> Result<(PteFlags, Option<Frame<M>>), MapError> {
         // A size mismatch would already have failed the caller's
         // `S::LEVEL` check.
         debug_assert_eq!(pte.is_huge(), S::HUGE_BIT);
 
-        let paddr = pte.address();
-        let was_user = pte.flags().contains(PteFlags::USER);
-        let owns_no_ref = PageProperty::from_leaf_flags(pte.flags()).software
+        let held = pte.take();
+        let paddr = PhysAddr::new(held & PteFlags::ADDRESS_MASK);
+        let flags = PteFlags::from_bits_truncate(held);
+        let was_user = flags.contains(PteFlags::USER);
+        let owns_no_ref = PageProperty::from_leaf_flags(flags).software
             & PageProperty::SOFTWARE_NO_FRAME_REF
             != 0;
-        pte.clear();
         // Local invalidation only; cross-CPU shootdown is the
         // consumer's responsibility.
         match range {
@@ -1187,7 +1198,7 @@ impl<'a> CursorMut<'a> {
             // on a machine whose RAM reaches past the aperture —
             // succeed against a slot naming unrelated memory and hand a
             // device window to the frame allocator.
-            return Ok(None);
+            return Ok((flags, None));
         }
 
         if was_user {
@@ -1210,7 +1221,7 @@ impl<'a> CursorMut<'a> {
         // the count.
         let frame: Frame<M> =
             unsafe { Frame::<M>::from_raw_at(paddr).map_err(|_| MapError::PathCorrupt)? };
-        Ok(Some(frame))
+        Ok((flags, Some(frame)))
     }
 
     /// Update the access/cache properties of the current entry at
@@ -1416,8 +1427,80 @@ impl CursorMut<'_> {
                 }
                 self.cur = VirtAddr::new(base + index as u64 * PAGE_SIZE_4KB);
                 let property = PageProperty::from_leaf_flags(pte.flags());
-                if let Some(frame) = self.take_leaf::<Size4Kb, M>(pte, Some(local))? {
+                if let (_, Some(frame)) = self.take_leaf::<Size4Kb, M>(pte, Some(local))? {
                     each(self.cur, property, UFrame::from_frame(frame));
+                }
+            }
+            self.cur = VirtAddr::new(base + last as u64 * PAGE_SIZE_4KB);
+        }
+        Ok(())
+    }
+
+    /// Mark the present 4 KiB leaf at the cursor used, for a fault that knows its
+    /// page is about to be. `false` when there is none.
+    pub fn mark_used(&mut self) -> Result<bool, MapError> {
+        let Some((table, first, _)) = self.next_leaf_table()? else {
+            return Ok(false);
+        };
+        let pte = entry_in_table(table, first);
+        if !pte.is_present() {
+            return Ok(false);
+        }
+        pte.set_accessed();
+        Ok(true)
+    }
+
+    /// Offer every present 4 KiB leaf from the cursor to `range.end` to `look`,
+    /// with whether the CPU used it since its Accessed bit was last cleared, and
+    /// do what it answers. A leaf taken goes to `taken` as
+    /// [`Self::unmap_present`] hands it over, with whether it was used up to the
+    /// moment it went.
+    ///
+    /// Clearing the bit invalidates nothing: a CPU that still caches the
+    /// translation reads through it without setting the bit again.
+    pub fn age_present<M: AnyUFrameMeta>(
+        &mut self,
+        mut look: impl FnMut(CursorEntry, bool) -> LeafAge,
+        mut taken: impl FnMut(VirtAddr, bool, UFrame<M>),
+    ) -> Result<(), MapError> {
+        let mut local = RangeInvalidation::new();
+        let aged = self.age_present_into(&mut local, &mut look, &mut taken);
+        local.finish();
+        aged
+    }
+
+    fn age_present_into<M: AnyUFrameMeta>(
+        &mut self,
+        local: &mut RangeInvalidation,
+        look: &mut impl FnMut(CursorEntry, bool) -> LeafAge,
+        taken: &mut impl FnMut(VirtAddr, bool, UFrame<M>),
+    ) -> Result<(), MapError> {
+        while let Some((table, first, last)) = self.next_leaf_table()? {
+            let base = self.cur.as_u64() - first as u64 * PAGE_SIZE_4KB;
+            for index in first..last {
+                let pte = entry_in_table(table, index);
+                if !pte.is_present() {
+                    continue;
+                }
+                self.cur = VirtAddr::new(base + index as u64 * PAGE_SIZE_4KB);
+                let flags = pte.flags();
+                let entry = CursorEntry {
+                    vaddr: self.cur,
+                    paddr: Some(pte.address()),
+                    property: PageProperty::from_leaf_flags(flags),
+                    level: PageTableLevel::One,
+                };
+                match look(entry, flags.contains(PteFlags::ACCESSED)) {
+                    LeafAge::Keep => {}
+                    LeafAge::Rest => pte.clear_accessed(),
+                    LeafAge::Take => {
+                        if let (flags, Some(frame)) =
+                            self.take_leaf::<Size4Kb, M>(pte, Some(local))?
+                        {
+                            let used = flags.contains(PteFlags::ACCESSED);
+                            taken(self.cur, used, UFrame::from_frame(frame));
+                        }
+                    }
                 }
             }
             self.cur = VirtAddr::new(base + last as u64 * PAGE_SIZE_4KB);

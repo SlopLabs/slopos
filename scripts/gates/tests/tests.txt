@@ -1999,6 +1999,7 @@ kernel	slopos_mm::tests::tests_demand::test_demand_read_of_a_prot_none_mapping_i
 kernel	slopos_mm::tests::tests_exec_boundary::test_exec_reset_leaves_the_page_ledger_consistent
 kernel	slopos_mm::tests::tests_exec_boundary::test_exec_reset_reseeds_a_usable_layout
 kernel	slopos_mm::tests::tests_exec_boundary::test_exec_severs_previous_image_mappings
+kernel	slopos_mm::tests::tests_filemap_vma::test_ageing_takes_only_what_the_file_can_give_back
 kernel	slopos_mm::tests::tests_filemap_vma::test_file_fault_maps_the_resident_pages_around_it
 kernel	slopos_mm::tests::tests_filemap_vma::test_file_fault_without_a_table_frame_is_a_shortage
 kernel	slopos_mm::tests::tests_filemap_vma::test_file_vma_faults_in_and_unmap_releases_without_freeing

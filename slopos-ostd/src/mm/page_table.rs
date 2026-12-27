@@ -207,9 +207,30 @@ impl Pte {
         self.write((cur & PteFlags::ADDRESS_MASK) | flags.bits());
     }
 
+    /// Clear the entry, answering what it held: one exchange, so an Accessed
+    /// bit the CPU sets beside it is either in the answer or never set.
     #[inline]
-    pub(crate) fn clear(self) {
-        self.write(0);
+    pub(crate) fn take(self) -> u64 {
+        // SAFETY: as `read`.
+        unsafe { AtomicU64::from_ptr(self.raw).swap(0, Ordering::Relaxed) }
+    }
+
+    /// Set the Accessed bit, as the CPU does for a use.
+    #[inline]
+    pub(crate) fn set_accessed(self) {
+        // SAFETY: as `read`.
+        unsafe {
+            AtomicU64::from_ptr(self.raw).fetch_or(PteFlags::ACCESSED.bits(), Ordering::Relaxed)
+        };
+    }
+
+    /// Clear the Accessed bit alone, leaving whatever else the CPU stamps.
+    #[inline]
+    pub(crate) fn clear_accessed(self) {
+        // SAFETY: as `read`.
+        unsafe {
+            AtomicU64::from_ptr(self.raw).fetch_and(!PteFlags::ACCESSED.bits(), Ordering::Relaxed)
+        };
     }
 }
 

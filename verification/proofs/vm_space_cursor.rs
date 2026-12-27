@@ -136,10 +136,14 @@ pub enum Step {
     /// only if the entry says it owns one: the not-present guard refuses a
     /// double-free, the software bit refuses a free of a slot never taken.
     /// Intermediates stay linked until `VmSpace::drop`. `unmap_present` takes
-    /// this step once per present 4 KiB leaf, through the same guards.
+    /// this step once per present 4 KiB leaf, through the same guards, and
+    /// `age_present` once per leaf it is told to take: both go through
+    /// `take_leaf`, which clears the entry and reads what it held in one
+    /// exchange.
     Unmap,
     /// `CursorMut::protect::<S>(prop)`. Leaf flags only: no structural change,
-    /// no ref movement. `update_present` takes it for each leaf it rewrites.
+    /// no ref movement. `update_present` takes it for each leaf it rewrites,
+    /// `age_present` for each whose Accessed bit it clears.
     Protect,
     /// A map attempt the cursor **refuses**: `Overlap` on a present leaf, or
     /// `IntermediateAllocFailed` / `PathCorrupt` out of the Create-mode walk
