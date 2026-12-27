@@ -182,6 +182,12 @@ pub fn get_page_allocator_stats() -> PageAllocatorStats {
     }
 }
 
+/// Whether the allocator is far from empty: a thirty-second of memory is free.
+pub fn has_spare_frames() -> bool {
+    let stats = get_page_allocator_stats();
+    stats.free > stats.total / 32
+}
+
 /// `None` for an out-of-range CPU, or one whose per-CPU cache is not up.
 pub fn get_pcp_stats(cpu: usize) -> Option<PcpStats> {
     if cpu >= MAX_CPUS {

@@ -18,8 +18,10 @@
 //! toward whoever sized it, mapped or not, and toward nobody once the sizer is
 //! gone, since no death gives it back. A page of a shared memfd or ring counts
 //! toward no mapper, so mapping another process's memory never makes the
-//! mapper the victim; a file page counts toward each process that faulted it
-//! in. Only a process the writer could `kill` is ever taken: one holding a
+//! mapper the victim; a clean file page counts toward nobody and a written one
+//! toward its owner. Before anybody is ended for frames, file pages nobody uses
+//! are taken back, for as long as that gets anywhere ([`crate::pressure`]).
+//! Only a process the writer could `kill` is ever taken: one holding a
 //! capability the writer lacks is as safe from the killer as from the
 //! writer, unless the writer is init, whose failed write would take the
 //! machine down. Init itself, like a kernel task, which has no address space,
@@ -31,12 +33,14 @@ use slopos_abi::quota::ResourceKind;
 use slopos_abi::task::{INVALID_TASK_ID, TASK_NAME_MAX_LEN};
 use slopos_ostd::handle::Handle;
 use slopos_ostd::mm::KArc;
-use slopos_ostd::process::Process;
 use slopos_ostd::process::quota::held_by;
+use slopos_ostd::process::{AccountId, Process};
 use slopos_ostd::sync::wait_queue::current_task_is_killed;
 use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, Mutex, SpinLock, WaitAbort, WaitQueue};
 use slopos_ostd::{klog_warn, lock_class};
 
+use crate::filemap_hook::{self, Made, Room};
+use crate::pressure::{self, waited_too_long};
 use crate::process_vm::{ProcessVm, for_each_bound, process_vm_released};
 
 /// What a write found missing.
@@ -46,6 +50,9 @@ pub enum OomTrigger {
     Commit,
     /// The buddy had no frame, even after reclaim.
     Frames,
+    /// Pages come back as fast as they are taken, and the machine does little
+    /// else: the write is served, but somebody has to go.
+    Thrashing,
 }
 
 impl OomTrigger {
@@ -53,22 +60,24 @@ impl OomTrigger {
         match self {
             Self::Commit => "the commit ceiling refused a page",
             Self::Frames => "no free frame after reclaim",
+            Self::Thrashing => "file pages are read back as fast as they are freed",
         }
     }
 
-    /// The ledger row a victim is weighed by: what its death gives back to a
-    /// write that found this missing.
-    fn weight(self) -> ResourceKind {
+    /// What a victim's death gives back to a write that found this missing. In
+    /// frames that leaves out a file page it cannot store to, which goes without
+    /// anybody's death.
+    fn weight(self, account: AccountId) -> u32 {
         match self {
-            Self::Commit => ResourceKind::CommitPages,
-            Self::Frames => ResourceKind::ResidentPages,
+            Self::Commit => held_by(account, ResourceKind::CommitPages),
+            Self::Frames | Self::Thrashing => held_by(account, ResourceKind::ResidentPages),
         }
     }
 
     fn measure(self) -> &'static str {
         match self {
             Self::Commit => "committed pages",
-            Self::Frames => "frames",
+            Self::Frames | Self::Thrashing => "frames",
         }
     }
 }
@@ -186,27 +195,55 @@ pub enum OomVerdict {
     Unresolved,
 }
 
-/// Serve a user write that found no page. Blocks, so the caller must hold no
+/// Serve a user write to `page` that found no page. Blocks, so the caller must hold no
 /// lock and may sleep; the address space the write faulted in is not held.
-pub fn out_of_memory(trigger: OomTrigger) -> OomVerdict {
+pub fn out_of_memory(trigger: OomTrigger, page: u64) -> OomVerdict {
     if current_task_is_killed() {
         return OomVerdict::Retry;
     }
-    if trigger == OomTrigger::Frames {
-        if crate::reclaim_pages(RECLAIM_BEFORE_KILL) != 0 {
-            return OomVerdict::Retry;
-        }
-        // A set no process maps any more is reclaimed only once its writeback
-        // is out, and a boot without a writable disk has no thread for that.
-        crate::filemap_hook::filemap_drain();
-        if crate::reclaim_pages(RECLAIM_BEFORE_KILL) != 0 {
-            return OomVerdict::Retry;
-        }
+    if trigger == OomTrigger::Frames && find_frames(page) {
+        return OomVerdict::Retry;
     }
     let Some(ops) = ops() else {
         return OomVerdict::Unresolved;
     };
     serve(ops, trigger)
+}
+
+/// How long one wait for frames sleeps before the time lost is counted.
+const FRAMES_WAIT_MS: u64 = 250;
+
+/// Look for frames that cost nobody's life, waiting for those on their way.
+/// `false` once none are, once the task has waited its share, or once pages
+/// only go round: a page that came back may go to another task every time, so
+/// "try again" must have an end.
+fn find_frames(page: u64) -> bool {
+    let task_id = slopos_ostd::cpu::x86_64::pcr::current_task_id();
+    let now = slopos_kernel_services::clock::uptime_ms;
+    // Counted here too: with more tasks waiting than are remembered, the record
+    // of this one may be gone at every look.
+    let first = now();
+    while !pressure::refused(task_id, page, now()) && !waited_too_long(first, now()) {
+        if crate::reclaim_pages(RECLAIM_BEFORE_KILL) != 0 {
+            return true;
+        }
+        // A set no process maps any more is reclaimed only once its writeback
+        // is out, and a boot without a writable disk has no thread for that.
+        filemap_hook::filemap_drain();
+        if crate::reclaim_pages(RECLAIM_BEFORE_KILL) != 0 {
+            return true;
+        }
+        let began = now();
+        let made = filemap_hook::filemap_make_room(Room::Frames, FRAMES_WAIT_MS);
+        let thrashing = pressure::lost(task_id, began, now());
+        match made {
+            Made::Room | Made::Killed => return true,
+            Made::Nothing => return false,
+            Made::Waiting if thrashing => return false,
+            Made::Waiting => {}
+        }
+    }
+    false
 }
 
 fn serve(ops: &dyn OomOps, trigger: OomTrigger) -> OomVerdict {
@@ -265,6 +302,7 @@ pub(crate) fn decide(ops: &dyn OomOps, trigger: OomTrigger) -> Decision {
     let pid = match ops.kill(&chosen.process) {
         Some(killed) => {
             KILLS.fetch_add(1, Ordering::AcqRel);
+            pressure::relieved(now);
             LAST_VICTIM.store(killed.pid, Ordering::Release);
             report_kill(&killed, &chosen, trigger);
             killed.pid
@@ -328,10 +366,9 @@ pub(crate) struct Candidate {
 /// holding none is never worth a kill: killing it would free nothing the
 /// write is waiting for.
 pub(crate) fn choose_victim(ops: &dyn OomOps, trigger: OomTrigger) -> Option<Candidate> {
-    let weight = trigger.weight();
     let mut best: Option<Candidate> = None;
     for_each_bound(|vm, process| {
-        let held = held_by(process.account(), weight);
+        let held = trigger.weight(process.account());
         if held == 0 || best.as_ref().is_some_and(|b| b.held >= held) {
             return;
         }

@@ -34,7 +34,7 @@ pub const SOFTWARE_COW: u8 = 0b001;
 /// frame, which can be taken away and read from its file again. A fork copies
 /// it; a copy-on-write break drops it, whichever frame the leaf ends up with:
 /// what the process stores from then on is nowhere else.
-pub const SOFTWARE_SET_PAGE: u8 = 0b100;
+pub const SOFTWARE_SET_PAGE: u8 = PageProperty::SOFTWARE_REVOCABLE;
 
 const _: () = assert!(
     (SOFTWARE_COW | SOFTWARE_SET_PAGE) & PageProperty::SOFTWARE_NO_FRAME_REF == 0

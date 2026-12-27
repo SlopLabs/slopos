@@ -29,6 +29,7 @@ pub mod paging;
 pub mod paging_defs;
 pub mod pat;
 pub mod pinned_user_buffer;
+pub mod pressure;
 pub mod process_vm;
 pub mod slab;
 pub mod stack_region;

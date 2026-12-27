@@ -78,6 +78,8 @@ pub struct VmSpace {
     /// disappears; a consumer-maintained count would be a second truth that
     /// drifts.
     resident: AtomicU32,
+    /// The resident leaves that carry [`PageProperty::SOFTWARE_REVOCABLE`].
+    revocable: AtomicU32,
 }
 
 // SAFETY: `Frame<PageTableMeta>` is `Send + Sync` (the `META_SLOTS`
@@ -314,6 +316,7 @@ impl VmSpace {
             generation: AtomicU64::new(0),
             mm_ctx_handle: AtomicU64::new(0),
             resident: AtomicU32::new(0),
+            revocable: AtomicU32::new(0),
         })
     }
 
@@ -350,6 +353,7 @@ impl VmSpace {
             generation: AtomicU64::new(0),
             mm_ctx_handle: AtomicU64::new(0),
             resident: AtomicU32::new(0),
+            revocable: AtomicU32::new(0),
         })
     }
 
@@ -503,12 +507,30 @@ impl VmSpace {
         self.resident.load(Ordering::Relaxed)
     }
 
+    /// How many of [`Self::resident_pages`] are
+    /// [`PageProperty::SOFTWARE_REVOCABLE`].
+    pub fn revocable_pages(&self) -> u32 {
+        self.revocable.load(Ordering::Relaxed)
+    }
+
     /// A user leaf appeared (`delta > 0`) or left. Saturating rather than
     /// wrapping: a miscount must not read as four billion pages.
-    fn note_resident(&mut self, delta: i32) {
+    fn note_resident(&mut self, delta: i32, prop: PageProperty) {
         let resident = self.resident.get_mut();
         *resident = resident.saturating_add_signed(delta);
+        if is_revocable(prop) {
+            self.note_revocable(delta);
+        }
     }
+
+    fn note_revocable(&mut self, delta: i32) {
+        let revocable = self.revocable.get_mut();
+        *revocable = revocable.saturating_add_signed(delta);
+    }
+}
+
+fn is_revocable(prop: PageProperty) -> bool {
+    prop.user && !prop.write && prop.software & PageProperty::SOFTWARE_REVOCABLE != 0
 }
 
 fn check_range_alignment(range: &Range<VirtAddr>) -> Result<(), MapError> {
@@ -817,7 +839,8 @@ impl<'a> CursorMut<'a> {
         pte.set(paddr, flags);
         self.dirty = true;
         if prop.user {
-            self.space.note_resident(S::BYTES.div_ceil(4096) as i32);
+            self.space
+                .note_resident(S::BYTES.div_ceil(4096) as i32, prop);
         }
         Ok(())
     }
@@ -1088,8 +1111,15 @@ impl<'a> CursorMut<'a> {
             None
         };
 
-        if prop.user && displaced_paddr.is_none() {
-            self.space.note_resident(S::BYTES.div_ceil(4096) as i32);
+        let pages = S::BYTES.div_ceil(4096) as i32;
+        if displaced_paddr.is_some() {
+            let old = PageProperty::from_leaf_flags(pte.flags());
+            if old.user {
+                self.space.note_resident(-pages, old);
+            }
+        }
+        if prop.user {
+            self.space.note_resident(pages, prop);
         }
 
         let inner = frame.into_frame();
@@ -1180,10 +1210,9 @@ impl<'a> CursorMut<'a> {
         let held = pte.take();
         let paddr = PhysAddr::new(held & PteFlags::ADDRESS_MASK);
         let flags = PteFlags::from_bits_truncate(held);
-        let was_user = flags.contains(PteFlags::USER);
-        let owns_no_ref = PageProperty::from_leaf_flags(flags).software
-            & PageProperty::SOFTWARE_NO_FRAME_REF
-            != 0;
+        let prop = PageProperty::from_leaf_flags(flags);
+        let was_user = prop.user;
+        let owns_no_ref = prop.software & PageProperty::SOFTWARE_NO_FRAME_REF != 0;
         // Local invalidation only; cross-CPU shootdown is the
         // consumer's responsibility.
         match range {
@@ -1202,7 +1231,8 @@ impl<'a> CursorMut<'a> {
         }
 
         if was_user {
-            self.space.note_resident(-(S::BYTES.div_ceil(4096) as i32));
+            self.space
+                .note_resident(-(S::BYTES.div_ceil(4096) as i32), prop);
             if let Some(hook) = current_cursor_unmap_hook() {
                 hook.after_unmap(
                     self.cur,
@@ -1280,6 +1310,15 @@ impl<'a> CursorMut<'a> {
         }
         if S::HUGE_BIT {
             flags |= PteFlags::HUGE;
+        }
+        let pages = S::BYTES.div_ceil(4096) as i32;
+        match (
+            is_revocable(PageProperty::from_leaf_flags(pte.flags())),
+            is_revocable(prop),
+        ) {
+            (true, false) => self.space.note_revocable(-pages),
+            (false, true) => self.space.note_revocable(pages),
+            _ => {}
         }
         pte.set_flags_only(flags);
         match range {

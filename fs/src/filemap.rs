@@ -13,7 +13,7 @@
 //! A mapping reserves an *extent* ([`reserve_range`]) and populates nothing;
 //! frames arrive from [`fault_page_in_set`], which runs on the faulting task's
 //! kernel stack and may block on the filesystem. A slot holding
-//! [`PhysAddr::NULL`] is a page nobody has faulted yet, for which the
+//! no frame is a page nobody has faulted yet, or one taken back, for which the
 //! filesystem is still the authority. Mapping a file therefore costs frames
 //! only for the pages a process touches — and, for a set no mapping can
 //! write, the [`READAHEAD_PAGES`] after each one it reads, or the aligned
@@ -45,9 +45,9 @@
 //! stores written. The hold goes once the last mapping has gone and its
 //! writeback is out.
 //!
-//! A truncate that shrinks a mapped file unkeys the set too ([`resize`]). Its
-//! mappings keep the frames they have, their stores stop being written back,
-//! and a fault on a page they never populated is refused.
+//! A truncate that shrinks a mapped file clears the set's pages past the new end
+//! ([`resize`]). A mapping keeps those it has, and reads zeros in them; a fault
+//! on one it lacks is refused.
 //!
 //! Lock order: a [`FILEMAP_IO`] stripe (sleeping, held across the filesystem
 //! calls for one inode; never two at once), then either [`FILEMAP`] (spinning;
@@ -57,27 +57,32 @@
 //! dropped. [`release`] is reached from process teardown under a preempt
 //! guard, so it queues and [`drain_pending`] completes the work.
 //!
-//! The inode cap bounds the registry; the page ceiling is derived from usable
-//! physical memory, because a page under a live user PTE is unreclaimable by
-//! construction. A principal's share of each stops one process cornering the
-//! budget. One slot holds one charge, so a set has one owner: whoever most
-//! recently reserved or mapped it.
+//! The inode cap bounds the registry. Pages have two ceilings, both derived from
+//! usable physical memory. Those of a set nobody writes are only lent: charged
+//! to nobody, and at the ceiling [`reclaim`] takes back the ones nobody uses.
+//! Those of a set a shared mapping may have stored to are nowhere else. They
+//! stay, charged to whoever maps the set for writing, whose share of the second
+//! ceiling stops one process cornering it.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+pub mod reclaim;
+
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use slopos_abi::Errno;
 use slopos_abi::addr::PhysAddr;
 use slopos_abi::quota::PinnedBytesAxis;
-use slopos_mm::filemap_hook::{FileMapOps, FilePageError};
+use slopos_mm::filemap_hook::{FaultedPage, FileMapOps, FilePageError, HowFaulted, Made, Room};
 use slopos_mm::hhdm::PhysAddrHhdm;
 use slopos_mm::page_alloc::{alloc_kernel_page_unscrubbed, get_page_allocator_stats};
 use slopos_mm::vma_region::FileMapRef;
+use slopos_ostd::mm::frame::reference_count_at;
 use slopos_ostd::mm::frame::{claim_owned_anon_page, release_owned_anon_page};
 use slopos_ostd::mm::uframe::UFrame;
 use slopos_ostd::process::AccountId;
 use slopos_ostd::process::quota::{ChargeSlot, try_charge};
 use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, Mutex, SpinLock, WaitAbort, WaitQueue};
 use slopos_ostd::{KVec, klog_info, lock_class};
+use slopos_reclaim_core::page::{Return, Slot, Stamp};
 
 use crate::vfs::orphan::{self, OpenRefError};
 use crate::vfs::traits::same_filesystem;
@@ -99,7 +104,15 @@ const _: () = assert!(core::mem::size_of::<PageSet>() <= 104);
 /// admission check is one load rather than a walk of the registry.
 static POPULATED_PAGES: AtomicU32 = AtomicU32::new(0);
 
-/// The fraction of usable physical memory the registry may pin.
+/// The part of [`POPULATED_PAGES`] in sets that give none back: what a mapping
+/// stored is nowhere else, and a forgotten set can read nothing again.
+static KEPT_PAGES: AtomicU32 = AtomicU32::new(0);
+
+/// Pages evicted since boot: the clock an evicted page is stamped with.
+static EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// The fraction of usable physical memory file pages may fill, those that can
+/// be taken back and those that cannot each.
 const MAPPED_PAGE_SHARE: u32 = 4;
 
 /// The fraction of the registry's ceiling one principal may hold: a linker
@@ -109,7 +122,7 @@ const PRINCIPAL_PAGE_SHARE: u32 = 2;
 /// Floor for a machine whose usable memory is not known yet: 4 MiB.
 const MIN_MAPPED_PAGES: u32 = 1024;
 
-/// Pages one set's index may describe. The index is a single `KVec<PhysAddr>`
+/// Pages one set's index may describe. The index is a single `KVec<Slot>`
 /// against a 1 MiB `MAX_ALLOC_SIZE`, so this holds the allocation at 512 KiB
 /// and still describes 256 MiB of file.
 const MAX_SET_PAGES: u32 = 65536;
@@ -163,6 +176,11 @@ pub fn install_pinned_default() -> u32 {
     pages
 }
 
+/// The ceiling in force, for each kind of page.
+pub fn page_ceiling() -> u32 {
+    max_mapped_pages()
+}
+
 /// Override the derived ceiling, so a test can reach a refusal without pinning
 /// a quarter of the machine.
 #[cfg(feature = "tests")]
@@ -170,13 +188,26 @@ pub(crate) fn set_page_ceiling_for_test(pages: u32) -> u32 {
     PAGE_CEILING.swap(pages, Ordering::Relaxed)
 }
 
+/// Pages in sets that give them back.
+fn clean_pages() -> u32 {
+    POPULATED_PAGES
+        .load(Ordering::Relaxed)
+        .saturating_sub(KEPT_PAGES.load(Ordering::Relaxed))
+}
+
+fn frame_of(slot: Slot) -> Option<PhysAddr> {
+    slot.frame().map(PhysAddr::new)
+}
+
 /// Why a page set could not be handed out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileMapError {
     /// Every page-set slot is in use.
     TooManyInodes,
-    /// The registry's page ceiling.
+    /// The registry's page ceiling, for pages nobody can take back.
     TooManyPages,
+    /// The registry's page ceiling, for pages [`reclaim`] can.
+    Full,
     NoMemory,
     /// The request covers no page.
     EmptyRange,
@@ -194,7 +225,7 @@ pub enum FileMapError {
 impl FileMapError {
     pub fn to_errno(self) -> Errno {
         match self {
-            Self::TooManyInodes | Self::TooManyPages | Self::NoMemory => Errno::ENOMEM,
+            Self::TooManyInodes | Self::TooManyPages | Self::Full | Self::NoMemory => Errno::ENOMEM,
             Self::EmptyRange | Self::PastEof | Self::Stale => Errno::EINVAL,
             Self::WriteRefused => Errno::EACCES,
             Self::Io => Errno::EIO,
@@ -230,11 +261,12 @@ struct PageSet {
     inode: InodeId,
     /// File-relative index of `pages[0]`.
     first_page: u64,
-    /// The reserved extent, one entry per page. [`PhysAddr::NULL`] is a page
-    /// the extent describes that nobody has faulted yet.
-    pages: KVec<PhysAddr>,
-    /// Non-null entries in `pages` — what the charge and both ceilings count.
-    /// Not the reference count: a reserved page costs a reference, no frame.
+    /// The reserved extent, one entry per page: its frame and age, what it left
+    /// behind when it was evicted, or nothing yet.
+    pages: KVec<Slot>,
+    /// Entries of `pages` with a frame — what the charge and both ceilings
+    /// count. Not the reference count: a reserved page costs a reference, no
+    /// frame.
     populated: u32,
     /// Mapping references, counted in pages, plus the one unit an in-flight
     /// fault holds until its caller has installed the PTE or given up.
@@ -257,9 +289,8 @@ struct PageSet {
     /// The principal the frames are charged to. One charge per slot, so a
     /// second principal takes the whole set rather than a share of it.
     owner: AccountId,
-    /// The frames' charge, equal to `populated` while the set is live. A frame
-    /// under a user PTE is pinned against reclaim, which is what the
-    /// `PinnedBytes` axis counts.
+    /// The frames' charge: `populated` for a `dirtyable` set, nothing for any
+    /// other, whose pages are only lent.
     charge: ChargeSlot<PinnedBytesAxis>,
     /// Non-zero once nothing maps the set any more and its pages are clean:
     /// they are then a cache of the file, charged to nobody, served to
@@ -289,8 +320,46 @@ impl PageSet {
     }
 
     fn frame_at(&self, page: u64) -> Option<PhysAddr> {
-        let pa = *self.pages.get(self.index_of(page)?)?;
-        (!pa.is_null()).then_some(pa)
+        frame_of(*self.pages.get(self.index_of(page)?)?)
+    }
+
+    /// Whether the set's pages stay until it goes.
+    fn keeps_pages(&self) -> bool {
+        self.dirtyable || self.forgotten
+    }
+
+    /// Change what decides [`Self::keeps_pages`], with the pages moved from one
+    /// count to the other.
+    fn change_kind(&mut self, change: impl FnOnce(&mut Self)) {
+        let before = self.keeps_pages();
+        change(self);
+        match (before, self.keeps_pages()) {
+            (false, true) => KEPT_PAGES.fetch_add(self.populated, Ordering::Relaxed),
+            (true, false) => KEPT_PAGES.fetch_sub(self.populated, Ordering::Relaxed),
+            _ => 0,
+        };
+    }
+
+    fn count_in(&mut self, pages: u32) {
+        self.populated += pages;
+        POPULATED_PAGES.fetch_add(pages, Ordering::Relaxed);
+        if self.keeps_pages() {
+            KEPT_PAGES.fetch_add(pages, Ordering::Relaxed);
+        }
+        if self.is_idle() {
+            IDLE_PAGES.fetch_add(pages, Ordering::Relaxed);
+        }
+    }
+
+    fn count_out(&mut self, pages: u32) {
+        self.populated -= pages;
+        POPULATED_PAGES.fetch_sub(pages, Ordering::Relaxed);
+        if self.keeps_pages() {
+            KEPT_PAGES.fetch_sub(pages, Ordering::Relaxed);
+        }
+        if self.is_idle() {
+            IDLE_PAGES.fetch_sub(pages, Ordering::Relaxed);
+        }
     }
 
     fn is_idle(&self) -> bool {
@@ -647,7 +716,9 @@ fn reserve_slot(
     for (idx, entry) in sets.iter().enumerate() {
         if entry.fs.is_some() && !owner.is_none() && entry.owner == owner {
             owned_sets += 1;
-            owned_pages = owned_pages.saturating_add(entry.populated);
+            if entry.dirtyable {
+                owned_pages = owned_pages.saturating_add(entry.populated);
+            }
         }
         if entry.holds(fs, inode) {
             existing = Some(idx);
@@ -685,17 +756,25 @@ fn reserve_slot(
         return Err(FileMapError::TooManyPages);
     }
 
-    // A set the caller does not own is re-homed whole, so it costs a slot and
-    // every frame it already holds. A fresh slot is the same case: its owner is
-    // nobody, and it holds nothing.
-    let rehome = sets[slot].owner != owner;
+    // A set the caller does not own is re-homed whole, so it costs a slot and,
+    // once it can be written, every frame it already holds. A fresh slot is the
+    // same case: its owner is nobody, and it holds nothing. A reader takes no
+    // written set over while its writer lives: the pages are the writer's.
+    let rehome = sets[slot].owner != owner
+        && (writable || !sets[slot].dirtyable || is_gone(sets[slot].owner));
+    let first_write = writable && !sets[slot].dirtyable;
+    let written = writable || sets[slot].dirtyable;
     if !owner.is_none() && rehome && owned_sets >= MAX_INODES_PER_ACCOUNT {
         return Err(FileMapError::TooManyInodes);
     }
     let over_share = |taking: u32| {
         !owner.is_none() && owned_pages.saturating_add(taking) > max_pages_per_account()
     };
-    let mut taking = if rehome { sets[slot].populated } else { 0 };
+    let mut taking = if written && (rehome || first_write) {
+        sets[slot].populated
+    } else {
+        0
+    };
     // An idle set's pages are a cache: when the caller cannot take them on, the
     // mapping starts empty rather than failing. Decided here, done below the
     // last refusable step.
@@ -705,7 +784,14 @@ fn reserve_slot(
         shed = true;
         taking = 0;
     }
-    if over_share(taking) {
+    // Pages that could be taken back until now, and would no longer.
+    let over_ceiling = first_write
+        && KEPT_PAGES.load(Ordering::Relaxed).saturating_add(taking) > max_mapped_pages();
+    if sheddable && over_ceiling {
+        shed = true;
+        taking = 0;
+    }
+    if !shed && ((written && (rehome || first_write) && over_share(taking)) || over_ceiling) {
         return Err(FileMapError::TooManyPages);
     }
 
@@ -738,22 +824,23 @@ fn reserve_slot(
     if shed {
         shed_pages(entry);
     }
-    if rehome {
+    if rehome || first_write {
         match reservation {
             Some(reservation) => entry.charge.put(reservation),
             None => entry.charge.take(),
         }
+    }
+    if rehome {
         entry.owner = owner;
     }
     if fresh {
         entry.fs = Some(fs);
         entry.inode = inode;
         entry.generation = entry.generation.wrapping_add(1);
-        entry.dirtyable = false;
         index::insert(fs, inode, slot);
     }
     take_refs(entry, page_count);
-    entry.dirtyable |= writable;
+    entry.change_kind(|entry| entry.dirtyable |= writable);
     revive(entry);
     let held = core::mem::replace(&mut entry.held, true);
 
@@ -795,7 +882,7 @@ fn evict_idle_except(sets: &mut [PageSet], want: u32, except: Option<u32>) -> u3
 fn park_set(entry: &mut PageSet) {
     entry.charge.take();
     entry.owner = AccountId::NONE;
-    entry.dirtyable = false;
+    entry.change_kind(|entry| entry.dirtyable = false);
     // Zero means live, so the counter skips it when it wraps.
     entry.idle_since = IDLE_SEQ
         .fetch_add(1, Ordering::Relaxed)
@@ -823,14 +910,13 @@ fn take_refs(entry: &mut PageSet, n: u32) {
 /// idle set whose cache nobody can take on.
 fn shed_pages(entry: &mut PageSet) {
     unpark(entry);
-    for pa in entry.pages.iter_mut() {
-        if !pa.is_null() {
-            release_owned_anon_page(*pa);
-            *pa = PhysAddr::NULL;
+    for slot in entry.pages.iter_mut() {
+        if let Some(pa) = frame_of(*slot) {
+            release_owned_anon_page(pa);
+            *slot = Slot::EMPTY;
         }
     }
-    POPULATED_PAGES.fetch_sub(entry.populated, Ordering::Relaxed);
-    entry.populated = 0;
+    entry.count_out(entry.populated);
     entry.charge.take();
 }
 
@@ -840,9 +926,9 @@ fn widen_index(
     entry: &PageSet,
     union_first: u64,
     union_count: u32,
-) -> Result<KVec<PhysAddr>, FileMapError> {
+) -> Result<KVec<Slot>, FileMapError> {
     let mut out =
-        KVec::filled(PhysAddr::NULL, union_count as usize).map_err(|_| FileMapError::NoMemory)?;
+        KVec::filled(Slot::EMPTY, union_count as usize).map_err(|_| FileMapError::NoMemory)?;
     let shift = usize::try_from(entry.first_page.saturating_sub(union_first))
         .map_err(|_| FileMapError::TooManyPages)?;
     let slots = out.as_mut_slice();
@@ -881,13 +967,27 @@ pub fn fault_page_in_set(
     page_index: u64,
     read_around: bool,
 ) -> Result<UFrame, FileMapError> {
-    match read_into_set(map, page_index, read_around) {
+    let how = HowFaulted {
+        read_around,
+        over_share: false,
+    };
+    fault_page_how(map, page_index, how).map(|page| page.frame)
+}
+
+fn fault_page_how(
+    map: FileMapRef,
+    page_index: u64,
+    how: HowFaulted,
+) -> Result<FaultedPage, FileMapError> {
+    match read_into_set(map, page_index, how) {
         // A released set keeps its frames and its charge until its writeback
         // runs, and until then no eviction can take them; run it rather than
         // refuse a fault the queue is standing in the way of.
-        Err(FileMapError::TooManyPages) if PENDING.load(Ordering::Relaxed) != 0 => {
+        Err(FileMapError::TooManyPages | FileMapError::Full)
+            if PENDING.load(Ordering::Relaxed) != 0 =>
+        {
             drain_pending();
-            read_into_set(map, page_index, read_around)
+            read_into_set(map, page_index, how)
         }
         other => other,
     }
@@ -896,19 +996,23 @@ pub fn fault_page_in_set(
 fn read_into_set(
     map: FileMapRef,
     page_index: u64,
-    read_around: bool,
-) -> Result<UFrame, FileMapError> {
+    how: HowFaulted,
+) -> Result<FaultedPage, FileMapError> {
+    let found = |frame| FaultedPage {
+        frame,
+        went_round: false,
+    };
     // A populated page needs no read, so it is answered without queueing
     // behind whichever fault or writeback holds the file's I/O stripe. Queued
     // writeback is the flusher's: a fault that drained it would wait there
     // for another process's teardown.
-    let inode = match probe_fault(map, page_index, read_around)? {
-        FaultProbe::Present(frame) => return Ok(frame),
+    let inode = match probe_fault(map, page_index, how.read_around)? {
+        FaultProbe::Present(frame) => return Ok(found(frame)),
         FaultProbe::Missing(missing) => missing.inode,
     };
     let _io = io_lock(inode)?;
-    let missing = match probe_fault(map, page_index, read_around)? {
-        FaultProbe::Present(frame) => return Ok(frame),
+    let missing = match probe_fault(map, page_index, how.read_around)? {
+        FaultProbe::Present(frame) => return Ok(found(frame)),
         FaultProbe::Missing(missing) => missing,
     };
 
@@ -921,7 +1025,39 @@ fn read_into_set(
         .min(size.div_ceil(PAGE_SIZE) - missing.first)
         .max(1);
 
-    fill_window(map, page_index, &missing, wide as usize)
+    // Before the read, which a refusal would waste.
+    if !how.over_share {
+        room_for_page(map)?;
+    }
+    let page = fill_window(map, page_index, &missing, wide as usize, how)?;
+    reclaim::nudge();
+    Ok(page)
+}
+
+/// Whether the set `map` names may take a page now. Idle sets make room first.
+fn room_for_page(map: FileMapRef) -> Result<(), FileMapError> {
+    let mut sets = FILEMAP.lock();
+    match resolve(sets.as_mut_slice(), map) {
+        Some(entry) if entry.keeps_pages() => Ok(()),
+        Some(_) => clean_room(sets.as_mut_slice(), map),
+        None => Err(FileMapError::Stale),
+    }
+}
+
+/// [`room_for_page`] for a set that gives its pages back.
+fn clean_room(sets: &mut [PageSet], map: FileMapRef) -> Result<(), FileMapError> {
+    let ceiling = max_mapped_pages();
+    let held = clean_pages();
+    if held < ceiling {
+        return Ok(());
+    }
+    // Never this set: a fault that found it parked is about to reference it.
+    evict_idle_except(sets, held - ceiling + 1, Some(u32::from(map.slot)));
+    if clean_pages() < ceiling {
+        Ok(())
+    } else {
+        Err(FileMapError::Full)
+    }
 }
 
 /// Read up to `wide` pages from the window's first into fresh frames and
@@ -932,7 +1068,8 @@ fn fill_window(
     page_index: u64,
     missing: &Missing,
     wide: usize,
-) -> Result<UFrame, FileMapError> {
+    how: HowFaulted,
+) -> Result<FaultedPage, FileMapError> {
     // Readahead is best effort: frames the allocator cannot find cost it and
     // nothing else. A write to the file cannot land between the read and the
     // install: the caller holds the inode's I/O stripe across both, and so
@@ -955,7 +1092,7 @@ fn fill_window(
         }
         filled => filled?,
     };
-    publish_read(map, first, page_index, fill.publish(filled)?)
+    publish_read(map, first, page_index, fill.publish(filled)?, how)
 }
 
 /// Install the faulting page, then as many of the pages read around it as
@@ -965,23 +1102,26 @@ fn publish_read(
     first: u64,
     page_index: u64,
     mut pages: FilledPages<'_>,
-) -> Result<UFrame, FileMapError> {
+    how: HowFaulted,
+) -> Result<FaultedPage, FileMapError> {
     let at = (page_index - first) as usize;
     let fault = pages.take(at).ok_or(FileMapError::NoMemory)?;
-    let answer = install_page(map, page_index, fault)?;
+    // Text's faults alone read around the page.
+    let code = how.read_around;
+    let answer = install_page(map, page_index, fault, how)?;
     // Best effort: a page read around the fault that finds no room is left
     // for its own fault. After the fault the frames past the first refused go
     // back with `pages`; before it a page another fault filled meanwhile is
     // passed over.
     for k in at + 1.. {
         match pages.take(k) {
-            Some(frame) if install_readahead(map, first + k as u64, frame) => {}
+            Some(frame) if install_readahead(map, first + k as u64, frame, code) => {}
             _ => break,
         }
     }
     for k in 0..at {
         if let Some(frame) = pages.take(k) {
-            install_readahead(map, first + k as u64, frame);
+            install_readahead(map, first + k as u64, frame, code);
         }
     }
     Ok(answer)
@@ -1125,11 +1265,15 @@ fn frame_bytes(frame: &mut PhysAddr) -> Option<&mut [u8]> {
 pub fn resident_in_set(map: FileMapRef, first_page: u64, out: &mut [Option<UFrame>]) {
     let mut sets = FILEMAP.lock();
     let entry = resolve(sets.as_mut_slice(), map);
+    let Some(entry) = entry else {
+        return;
+    };
     for (page, slot) in (first_page..).zip(out.iter_mut()) {
-        *slot = entry
-            .as_ref()
-            .and_then(|e| e.frame_at(page))
-            .and_then(|pa| hold_frame(pa).ok());
+        *slot = entry.index_of(page).and_then(|idx| {
+            let held = hold_frame(frame_of(entry.pages[idx])?).ok()?;
+            entry.pages[idx] = entry.pages[idx].found();
+            Some(held)
+        });
     }
 }
 
@@ -1168,6 +1312,9 @@ fn probe_fault(
     }
     if let Some(pa) = entry.frame_at(page_index) {
         let frame = hold_frame(pa)?;
+        if let Some(idx) = entry.index_of(page_index) {
+            entry.pages[idx] = entry.pages[idx].seen();
+        }
         take_refs(entry, 1);
         revive(entry);
         return Ok(FaultProbe::Present(frame));
@@ -1201,108 +1348,95 @@ fn probe_fault(
     }))
 }
 
-/// What [`install_page`] decided about the frame it was handed.
-enum Install {
-    Took(UFrame),
-    /// Another CPU populated the page first; its frame is the answer.
-    Lost(UFrame),
-    Refused(FileMapError),
+/// Publish the page a fault asked for, or answer the one another CPU published
+/// first. The frame not used goes back.
+fn install_page(
+    map: FileMapRef,
+    page_index: u64,
+    pa: PhysAddr,
+    how: HowFaulted,
+) -> Result<FaultedPage, FileMapError> {
+    let installed = install_page_locked(map, page_index, pa, how);
+    if !matches!(&installed, Ok(page) if page.frame.paddr() == pa) {
+        release_owned_anon_page(pa);
+    }
+    installed
 }
 
-/// Publish one frame into the set, charging it to the set's owner.
-fn install_page(map: FileMapRef, page_index: u64, pa: PhysAddr) -> Result<UFrame, FileMapError> {
-    let ceiling = max_mapped_pages();
-    let verdict = {
-        let mut sets = FILEMAP.lock();
-        let resolved = match resolve(sets.as_mut_slice(), map) {
-            Some(entry) => entry.index_of(page_index).map(|idx| (entry.owner, idx)),
-            None => None,
-        };
-        match resolved {
-            None => Install::Refused(FileMapError::Stale),
-            Some((owner, idx)) => {
-                let mut held = POPULATED_PAGES.load(Ordering::Relaxed);
-                if held >= ceiling && sets[map.slot as usize].pages[idx].is_null() {
-                    // Never this set: a fault that found it parked is about to
-                    // reference it.
-                    evict_idle_except(
-                        sets.as_mut_slice(),
-                        held - ceiling + 1,
-                        Some(u32::from(map.slot)),
-                    );
-                    held = POPULATED_PAGES.load(Ordering::Relaxed);
-                }
-                let entry = &mut sets[map.slot as usize];
-                let taken = entry.pages[idx];
-                let answer = hold_frame(if taken.is_null() { pa } else { taken });
-                if !taken.is_null() {
-                    match answer {
-                        Ok(frame) => {
-                            take_refs(entry, 1);
-                            Install::Lost(frame)
-                        }
-                        Err(e) => Install::Refused(e),
-                    }
-                } else if held >= ceiling {
-                    Install::Refused(FileMapError::TooManyPages)
-                } else {
-                    match (answer, try_charge::<PinnedBytesAxis>(owner, 1)) {
-                        (Err(e), _) => Install::Refused(e),
-                        (_, Err(_)) => Install::Refused(FileMapError::TooManyPages),
-                        (Ok(frame), Ok(reservation)) => {
-                            entry.charge.grow(reservation);
-                            entry.pages[idx] = pa;
-                            entry.populated = entry.populated.saturating_add(1);
-                            POPULATED_PAGES.fetch_add(1, Ordering::Relaxed);
-                            take_refs(entry, 1);
-                            Install::Took(frame)
-                        }
-                    }
-                }
-            }
-        }
-    };
-    match verdict {
-        Install::Took(frame) => Ok(frame),
-        Install::Lost(winner) => {
-            release_owned_anon_page(pa);
-            Ok(winner)
-        }
-        Install::Refused(e) => {
-            release_owned_anon_page(pa);
-            Err(e)
-        }
+fn install_page_locked(
+    map: FileMapRef,
+    page_index: u64,
+    pa: PhysAddr,
+    how: HowFaulted,
+) -> Result<FaultedPage, FileMapError> {
+    let mut sets = FILEMAP.lock();
+    let entry = resolve(sets.as_mut_slice(), map).ok_or(FileMapError::Stale)?;
+    let idx = entry.index_of(page_index).ok_or(FileMapError::Stale)?;
+    if let Some(taken) = frame_of(entry.pages[idx]) {
+        let frame = hold_frame(taken)?;
+        entry.pages[idx] = entry.pages[idx].seen();
+        take_refs(entry, 1);
+        return Ok(FaultedPage {
+            frame,
+            went_round: false,
+        });
     }
+    if !entry.keeps_pages() && !how.over_share {
+        clean_room(sets.as_mut_slice(), map)?;
+    }
+    let entry = &mut sets[map.slot as usize];
+    let frame = hold_frame(pa)?;
+    let back = put_page(entry, idx, pa, how.read_around, true)?;
+    take_refs(entry, 1);
+    Ok(FaultedPage {
+        frame,
+        went_round: back == Return::Circle,
+    })
+}
+
+/// Put a page just read into its empty slot, charged to the set's owner when
+/// the set keeps its pages. `asked` for the page a fault was for.
+fn put_page(
+    entry: &mut PageSet,
+    idx: usize,
+    pa: PhysAddr,
+    code: bool,
+    asked: bool,
+) -> Result<Return, FileMapError> {
+    if entry.keeps_pages() {
+        if KEPT_PAGES.load(Ordering::Relaxed) >= max_mapped_pages() {
+            return Err(FileMapError::TooManyPages);
+        }
+        let reservation = try_charge::<PinnedBytesAxis>(entry.owner, 1)
+            .map_err(|_| FileMapError::TooManyPages)?;
+        entry.charge.grow(reservation);
+    }
+    let (slot, back) = Slot::read_in(
+        entry.pages[idx],
+        pa.as_u64(),
+        code,
+        asked,
+        Stamp::new(EVICTIONS.load(Ordering::Relaxed)),
+        u64::from(clean_pages()),
+    );
+    entry.pages[idx] = slot;
+    entry.count_in(1);
+    Ok(back)
 }
 
 /// Publish a page read ahead of any fault: no reference is taken, and a page
 /// that lost a race or finds no room gives its frame back. Answers whether
 /// the page went in.
-fn install_readahead(map: FileMapRef, page_index: u64, pa: PhysAddr) -> bool {
-    let ceiling = max_mapped_pages();
+fn install_readahead(map: FileMapRef, page_index: u64, pa: PhysAddr, code: bool) -> bool {
     let took = {
         let mut sets = FILEMAP.lock();
-        match resolve(sets.as_mut_slice(), map) {
-            Some(entry) => match entry.index_of(page_index) {
-                Some(idx)
-                    if entry.pages[idx].is_null()
-                        && POPULATED_PAGES.load(Ordering::Relaxed) < ceiling =>
-                {
-                    match try_charge::<PinnedBytesAxis>(entry.owner, 1) {
-                        Ok(reservation) => {
-                            entry.charge.grow(reservation);
-                            entry.pages[idx] = pa;
-                            entry.populated = entry.populated.saturating_add(1);
-                            POPULATED_PAGES.fetch_add(1, Ordering::Relaxed);
-                            true
-                        }
-                        Err(_) => false,
-                    }
-                }
-                _ => false,
-            },
-            None => false,
-        }
+        resolve(sets.as_mut_slice(), map).is_some_and(|entry| {
+            let room = entry.keeps_pages() || clean_pages() < max_mapped_pages();
+            entry.index_of(page_index).is_some_and(|idx| {
+                room && frame_of(entry.pages[idx]).is_none()
+                    && put_page(entry, idx, pa, code, false).is_ok()
+            })
+        })
     };
     if !took {
         release_owned_anon_page(pa);
@@ -1393,22 +1527,69 @@ fn store_into_set(fs: &'static dyn FileSystem, inode: InodeId, offset: u64, byte
     }
 }
 
-/// Zero the set's copy of the last page past `size`, before the file grows over
-/// it: a mapping may have stored there, and what it stored is no part of the
-/// file.
+/// Clear what a set holds of `inode` past `size`: a mapping may have stored
+/// there, and what it stored is no part of the file. A whole page past it
+/// leaves the set, unless somebody maps it: then it stays, counted and charged
+/// as before, and reads as the zeros a file that grows again has there.
 fn zero_past_end(fs: &'static dyn FileSystem, inode: InodeId, size: u64) {
-    static ZEROS: [u8; PAGE_SIZE_USIZE] = [0; PAGE_SIZE_USIZE];
     let within = (size % PAGE_SIZE) as usize;
     if within != 0 {
         store_into_set(fs, inode, size, &ZEROS[within..]);
     }
+    let mut from = 0;
+    loop {
+        let mut sets = FILEMAP.lock();
+        let Some(slot) = find_set(sets.as_slice(), fs, inode) else {
+            return;
+        };
+        let entry = &mut sets[slot];
+        let first = size.div_ceil(PAGE_SIZE).saturating_sub(entry.first_page);
+        let start = usize::try_from(first).unwrap_or(usize::MAX).max(from);
+        if start >= entry.pages.len() {
+            return;
+        }
+        let end = (start + CUT_SLOTS).min(entry.pages.len());
+        from = end;
+        let (mut cut, mut zeroed) = (0, 0);
+        for at in start..end {
+            let Some(pa) = frame_of(entry.pages[at]) else {
+                entry.pages[at] = Slot::EMPTY;
+                continue;
+            };
+            if reference_count_at(pa) == 1 {
+                release_owned_anon_page(pa);
+                entry.pages[at] = Slot::EMPTY;
+                cut += 1;
+                continue;
+            }
+            if let Some(virt) = pa.try_to_virt() {
+                let _ = slopos_ostd::mm::hhdm_bytes::write_bytes(virt, 0, &ZEROS);
+            }
+            zeroed += 1;
+            if zeroed == CUT_ZEROED {
+                from = at + 1;
+                break;
+            }
+        }
+        entry.count_out(cut);
+        if entry.dirtyable {
+            entry.charge.shrink(cut);
+        }
+    }
 }
+
+static ZEROS: [u8; PAGE_SIZE_USIZE] = [0; PAGE_SIZE_USIZE];
+
+/// Page slots one hold of [`FILEMAP`] clears, with interrupts off, and the
+/// pages it zeroes.
+const CUT_SLOTS: usize = 512;
+const CUT_ZEROED: usize = 32;
 
 /// Set the file's length, under its stripe, with what a set holds of it.
 ///
 /// Growing keeps the set. Shrinking first writes back what the new length
-/// keeps, and changes nothing if that fails; only then is the set unkeyed,
-/// whose pages past the end would otherwise answer for the file once it grows
+/// keeps, and changes nothing if that fails; only then are the set's pages past
+/// the end cleared, which would otherwise answer for the file once it grows
 /// again.
 pub fn resize(fs: &'static dyn FileSystem, inode: InodeId, len: u64) -> VfsResult<()> {
     let _io = io_lock(inode).map_err(|_| VfsError::Interrupted)?;
@@ -1424,8 +1605,7 @@ pub fn resize(fs: &'static dyn FileSystem, inode: InodeId, len: u64) -> VfsResul
         write_pages(&set, len)?;
     }
     fs.truncate(inode, len)?;
-    // Under the stripe still, or a mapping made in between joins the old set.
-    forget_inode(fs, inode);
+    zero_past_end(fs, inode, len);
     Ok(())
 }
 
@@ -1476,14 +1656,14 @@ pub fn retain(map: FileMapRef, pages: u32, writable: bool, holder: AccountId) ->
     };
     take_refs(entry, pages);
     if writable {
-        entry.dirtyable = true;
+        entry.change_kind(|entry| entry.dirtyable = true);
     }
-    rehome(entry, holder, held_sets, held_pages, per_account);
+    rehome(entry, holder, writable, held_sets, held_pages, per_account);
     revive(entry);
     true
 }
 
-/// Sets and populated pages `owner` is charged for.
+/// Sets `owner` holds, and the pages of them it is charged for.
 fn owned_by(sets: &[PageSet], owner: AccountId) -> (usize, u32) {
     if owner.is_none() {
         return (0, 0);
@@ -1491,16 +1671,26 @@ fn owned_by(sets: &[PageSet], owner: AccountId) -> (usize, u32) {
     sets.iter()
         .filter(|entry| entry.fs.is_some() && entry.owner == owner)
         .fold((0usize, 0u32), |(count, pages), entry| {
-            (count + 1, pages.saturating_add(entry.populated))
+            let charged = if entry.dirtyable { entry.populated } else { 0 };
+            (count + 1, pages.saturating_add(charged))
         })
+}
+
+/// Whether nobody answers for `owner`'s pages any more.
+fn is_gone(owner: AccountId) -> bool {
+    owner.is_none()
+        || slopos_ostd::process::quota::stats(owner, slopos_abi::quota::ResourceKind::PinnedBytes)
+            .is_none()
 }
 
 /// Charge the set to `holder` instead of its current owner, when that fits in
 /// `holder`'s share. A refused charge leaves the set as it was: failing the
-/// retain would tear down a mapping over accounting.
+/// retain would tear down a mapping over accounting. A written set stays its
+/// writer's when `holder` only reads it, for as long as the writer lives.
 fn rehome(
     entry: &mut PageSet,
     holder: AccountId,
+    writable: bool,
     held_sets: usize,
     held_pages: u32,
     per_account: u32,
@@ -1508,7 +1698,10 @@ fn rehome(
     if holder.is_none() || entry.owner == holder {
         return;
     }
-    let pages = entry.populated;
+    if entry.dirtyable && !writable && !is_gone(entry.owner) {
+        return;
+    }
+    let pages = if entry.dirtyable { entry.populated } else { 0 };
     if held_sets >= MAX_INODES_PER_ACCOUNT || held_pages.saturating_add(pages) > per_account {
         return;
     }
@@ -1576,8 +1769,10 @@ fn forget_set(entry: &mut PageSet) -> bool {
         PENDING.fetch_sub(1, Ordering::Relaxed);
     }
     entry.unindex();
-    entry.forgotten = true;
-    entry.dirtyable = false;
+    entry.change_kind(|entry| {
+        entry.forgotten = true;
+        entry.dirtyable = false;
+    });
     let held = core::mem::replace(&mut entry.held, false);
     if entry.refs == 0 {
         drop_set(entry);
@@ -1632,17 +1827,13 @@ fn drop_set(entry: &mut PageSet) {
     if entry.pending_release || entry.pending_flush {
         PENDING.fetch_sub(1, Ordering::Relaxed);
     }
-    for pa in entry.pages.iter() {
-        if pa.is_null() {
-            continue;
-        }
+    for pa in entry.pages.iter().filter_map(|slot| frame_of(*slot)) {
         // The set's own MetaSlot ref, claimed in `claim_unscrubbed_page`; with
         // no mapping left this is the last, so the frame returns to the buddy.
-        release_owned_anon_page(*pa);
+        release_owned_anon_page(pa);
     }
     entry.pages = KVec::new();
-    POPULATED_PAGES.fetch_sub(entry.populated, Ordering::Relaxed);
-    entry.populated = 0;
+    entry.count_out(entry.populated);
     entry.fs = None;
     entry.dirtyable = false;
     entry.pending_release = false;
@@ -1860,7 +2051,7 @@ fn next_populated(set: &SetName, from: u64) -> Option<u64> {
         .pages
         .get(skip..)?
         .iter()
-        .position(|pa| !pa.is_null())?;
+        .position(|slot| slot.frame().is_some())?;
     Some(entry.first_page + (skip + at) as u64)
 }
 
@@ -2019,15 +2210,16 @@ pub fn read_through(
     if buf.is_empty() {
         return None;
     }
-    let sets = FILEMAP.lock();
-    let entry = &sets[find_set(sets.as_slice(), fs, inode)?];
+    let mut sets = FILEMAP.lock();
+    let slot = find_set(sets.as_slice(), fs, inode)?;
+    let entry = &mut sets[slot];
     let (mut idx, mut page_off) = page_cursor(entry, offset)?;
     let mut done = 0usize;
     while done < buf.len() && idx < entry.pages.len() {
-        let pa = entry.pages[idx];
-        if pa.is_null() {
+        let Some(pa) = frame_of(entry.pages[idx]) else {
             break;
-        }
+        };
+        entry.pages[idx] = entry.pages[idx].seen();
         let take = (PAGE_SIZE_USIZE - page_off).min(buf.len() - done);
         let virt = pa.try_to_virt()?;
         if !slopos_ostd::mm::hhdm_bytes::read_bytes(virt, page_off, &mut buf[done..done + take]) {
@@ -2044,9 +2236,7 @@ pub fn read_through(
 /// holds a frame for.
 fn page_cursor(entry: &PageSet, offset: u64) -> Option<(usize, usize)> {
     let idx = entry.index_of(offset / PAGE_SIZE)?;
-    if entry.pages[idx].is_null() {
-        return None;
-    }
+    entry.pages[idx].frame()?;
     Some((idx, (offset % PAGE_SIZE) as usize))
 }
 
@@ -2071,13 +2261,18 @@ impl FileMapOps for FileMapHook {
         &self,
         map: FileMapRef,
         page_index: u64,
-        read_around: bool,
-    ) -> Result<UFrame, FilePageError> {
-        fault_page_in_set(map, page_index, read_around).map_err(|e| match e {
+        how: HowFaulted,
+    ) -> Result<FaultedPage, FilePageError> {
+        fault_page_how(map, page_index, how).map_err(|e| match e {
             FileMapError::Interrupted => FilePageError::Interrupted,
             FileMapError::NoMemory => FilePageError::NoMemory,
+            FileMapError::Full => FilePageError::Full,
             e => FilePageError::Refused(e.to_errno()),
         })
+    }
+
+    fn make_room(&self, room: Room, wait_ms: u64) -> Made {
+        reclaim::make_room(room, wait_ms)
     }
 
     fn resident(&self, map: FileMapRef, first_page: u64, out: &mut [Option<UFrame>]) {
@@ -2108,6 +2303,11 @@ pub fn populated_page_count() -> u32 {
         .iter()
         .filter(|e| !e.is_idle())
         .fold(0u32, |acc, e| acc.saturating_add(e.populated))
+}
+
+/// Pages that are only lent: every one [`reclaim`] may take back.
+pub fn clean_page_count() -> u32 {
+    clean_pages()
 }
 
 /// Pages idle sets hold as a cache of their files.

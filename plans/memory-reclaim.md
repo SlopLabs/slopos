@@ -1,10 +1,8 @@
 # Giving mapped file pages back
 
-What a process maps from a file stays in RAM until it unmaps it. The kernel
-bounds that with a fixed share instead of taking pages back, so a large link
-dies while most of what it holds could be read again from the disk. This plan
-makes a file page something the machine lends: taken back when memory is
-short, read again when it is touched.
+A file page is something the machine lends: taken back when memory is short,
+read again when it is touched. That holds for clean pages, up to a quarter of
+memory. This plan lets them fill what is free, and gives written pages back too.
 
 It is done when a debug link of the tests kernel finishes in a 4 GiB guest,
 when no fixed share bounds clean file pages, and when a machine whose working
@@ -25,12 +23,11 @@ The file pages are 466 MiB, against a share of at most 512 MiB in a 4 GiB
 machine (an eighth of usable memory, `PinnedBytes`). A `rustc` maps up to
 185 MiB more, and a build runs several.
 
-- **Nothing takes a mapped page back.** `filemap` drops only *idle* sets,
-  whole, once no process maps the file.
-- **A refused file page kills.** `complete_file_fault` answers `Fatal` for a
-  full share and for an empty allocator alike. An anonymous page would have
-  reached reclaim and the OOM killer.
-- **There is no reserve**, and no thread that works ahead.
+- **`reclaimd` takes clean pages back**, at a ceiling of a quarter of memory or
+  when frames are short. A fault that finds no room waits.
+- **Written pages stay** until their last mapping goes: an eighth of memory for
+  one owner, a quarter for all.
+- **There is no reserve** in the allocator.
 
 ## What the best systems do
 
@@ -112,9 +109,9 @@ the free step does not change.
    stays unwritten after its writer has unmapped or made the range read-only.
    Forgetting a set takes only its key. It keeps `dirtyable`, its charge and
    its hold on the inode, so a clean page of it can be freed and read again
-   like any other. A set forgotten by a truncate is never written back, by
-   anybody: the file under it is another one now. What was stored in it stays,
-   charged to its owner, until its last mapping goes, and is then dropped.
+   like any other. A truncate forgets nothing: a page past the new end that
+   somebody still maps is zeroed and stays in its set, counted and charged, or a
+   program could hold memory no limit sees by cutting its file.
 5. **A trim takes only a leaf marked as a set's**, and until phase 5 only one
    without the right to store. The mark is the last free software bit of a
    leaf. A `fork` copies it, breaking copy-on-write drops it. A private copy
@@ -142,9 +139,7 @@ fit a slot. A batch is 4096 pages, and four can wait at once, in a buffer made
 at boot: with ticks closing the epochs, one alone would free at most 0.8 GiB/s.
 
 - **A sighting** is an accessed bit found set, or a fault on the page itself.
-  A neighbour mapped with it is not seen. The bit is also collected when a
-  leaf is unmapped, in batches, or the libraries of a `rustc` that lives one
-  second would look unused.
+  A neighbour mapped with it is not seen.
 - A page is looked at once per closed epoch at most: the bit is cleared
   without a flush, so a CPU may not set it again until then. The leaf a fault
   was for is installed with its bit set, so a page the kernel brought in and
@@ -189,53 +184,14 @@ their epochs, and one shortage must not take two.
 
 For a shortage of frames the victim is weighed by what its end brings back:
 its resident pages, less its marked leaves, a second count kept beside the
-first, plus the `dirtyable` pages charged to it. So a clean file page counts
-for nobody and a written one for its owner alone. A shortage of commit keeps
-weighing promises.
+first. Only a leaf the process cannot store through counts as marked, so a clean
+file page counts for nobody and a written one for whoever maps it. A shortage of
+commit keeps weighing promises.
 
 ## Phases
 
-Each lands alone and leaves the tree better. Sizes as in the roadmap. Phase 1,
-keeping track of every page, has landed.
-
-### 2. Take pages back, under today's ceiling (L)
-
-Clean pages keep a ceiling of a quarter of memory. What changes is what
-happens there: instead of being refused, a fault wakes `reclaimd`, waits, and
-is served. That alone lets the 4 GiB link finish, 327 of its 466 MiB being
-clean, and it tries the protocol while the rest of memory is untouched.
-
-The parts it stands on are in the tree, with no caller yet:
-`user_mappings::age_set_pages_4kb` offers and takes the leaves rule 5 allows,
-and `reclaim-core` holds the ages, the stamps and the killer's tests. What is
-left lands as one series, since a machine that takes pages back without the
-thrashing test can freeze.
-
-- **The file map**: `reclaim-core`'s slots in the sets' index, the clock hand,
-  the quiet batches of rule 3.
-- **`reclaimd`**, a `KernelIo` thread, started at boot or the boot fails. The
-  table of such threads holds eight and may already be full on a laptop, so it
-  grows. It also writes back and lets go of the sets whose last mapping went:
-  today that is ext4's flusher, or whoever unmounts, reaps, syncs or runs out of
-  memory next, since a boot without a writable ext4 has no flusher.
-- **Copies that may not wait** (`FileIo::Refuse`): each caller is looked at. One
-  that holds a lock and finds a page gone lets the lock go, brings the page in
-  and looks again, as `futex_wait` does.
-- **Two ceilings, one for each kind.** The pages of `dirtyable` sets, which
-  nobody can take back yet, are counted apart: an eighth of memory for one
-  owner and a quarter for all, refused beyond as today. So a full clean
-  ceiling always holds pages that can go, and it never calls the killer. After
-  five seconds, or once the thrashing test is met while the allocator still
-  has frames, the fault goes over the ceiling. The killer is for an allocator
-  that has none.
-- **Charges.** A clean page is charged to nobody. The first writable mapping
-  charges the set's pages to its owner and is refused if they do not fit,
-  after `reclaimd` has emptied what it can. A `fork` moves no charge it cannot
-  pay, and is not refused. `RLIMIT_MEMLOCK` keeps today's default.
-- **The killer**, with its three tests and the new weight, in the same series,
-  never after it: reclaim without the thrashing test turns a failed build into
-  a frozen machine.
-- An empty allocator asks `reclaimd`, and waits, before the killer.
+Each lands alone and leaves the tree better. Sizes as in the roadmap. Phases 1
+and 2, keeping track of every page and taking clean ones back, have landed.
 
 ### 3. A memfd of single frames (M)
 
@@ -316,9 +272,9 @@ writing could never be cleaned.
   store to another of its pages ends the task, as a full disk does on Linux.
   The page is dropped only when the last mapping is gone, or a disk gone
   read-only would hold memory no kill frees.
-- Phase 1's thread does the writing.
+- The writing gets a thread of its own; `reclaimd` does no I/O.
 - Then the last fixed share goes for every page that can be written. Stored
-  pages of a set forgotten by a truncate, those the disk refused, and those of
+  pages the disk refused, and those of
   a file in `ramfs`, which lives in memory anyway, keep it and are not counted
   in the 20 %. `RLIMIT_MEMLOCK` means locked memory.
 
@@ -360,7 +316,8 @@ number.
 | Many generations, page-table walks by region | Coarser ages, more work per page with many large processes |
 | Reclaim inside the allocating task | A burst waits for the thread instead of helping it |
 | Memory limits by person or by group | One person's build can push out another's cache |
-| A mapping that follows a truncate | A difference from Linux for a file cut and rewritten while mapped |
+| `SIGBUS` past the end of a cut file | A page a mapping already had reads as zeros |
+| The accessed bit of a leaf that is unmapped or dies with its process | The libraries of a `rustc` that lives one second look unused. If a build is seen to read them again, collect it in batches |
 | Pinning (`mlock`) and hints (`madvise`) | A program cannot say what it needs; the roadmap has `madvise` in milestone 5 |
 
 [fbsd]: https://github.com/freebsd/freebsd-src/blob/main/sys/vm/vm_pageout.c

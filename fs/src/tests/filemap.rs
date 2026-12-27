@@ -10,7 +10,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use slopos_mm::filemap_hook::FilePageError;
+use slopos_mm::filemap_hook::{FilePageError, HowFaulted};
 use slopos_mm::vma_region::FileMapRef;
 use slopos_ostd::mm::uframe::UFrame;
 use slopos_ostd::process::AccountId;
@@ -896,9 +896,11 @@ pub fn test_filemap_page_ceiling_refuses() -> TestResult {
         Err(why) => return slopos_testing::fail!("could not seed the fixture file: {}", why),
     };
     // Room for exactly one more page than the registry already holds.
+    filemap::reclaim::hold_for_test(true);
     let previous = filemap::set_page_ceiling_for_test(filemap::populated_page_count() + 1);
     let verdict = ceiling_probe(inode);
     filemap::set_page_ceiling_for_test(previous);
+    filemap::reclaim::hold_for_test(false);
     filemap::drain_pending();
     drop_file(b"ceiling");
     match verdict {
@@ -922,8 +924,8 @@ fn ceiling_probe(inode: InodeId) -> Result<(), &'static str> {
         return Err("the fault below the ceiling was refused");
     }
     match second {
-        Err(FileMapError::TooManyPages) => {
-            if FileMapError::TooManyPages.to_errno() != slopos_abi::Errno::ENOMEM {
+        Err(FileMapError::TooManyPages | FileMapError::Full) => {
+            if FileMapError::Full.to_errno() != slopos_abi::Errno::ENOMEM {
                 return Err("the page ceiling does not report ENOMEM");
             }
             Ok(())
@@ -1202,7 +1204,7 @@ fn adopt_probe(grower: ScratchProcess, heir: AccountId) -> Result<(), &'static s
     // The set survives on this handle's reference; its owner does not.
     drop(grower);
 
-    let adopted = filemap::retain(map, 1, false, heir) && pinned_pages(heir) == 1;
+    let adopted = filemap::retain(map, 1, true, heir) && pinned_pages(heir) == 1;
     filemap::release(map, 1);
     filemap::release(map, 1);
     if !adopted {
@@ -1884,11 +1886,15 @@ pub fn test_filemap_fault_tells_a_shortage_from_a_failed_read() -> TestResult {
     let verdict = match reserved {
         Ok(map) => {
             let ops = filemap::filemap_ops();
+            let how = HowFaulted {
+                read_around: false,
+                over_share: false,
+            };
             SHORT_FS_STARVED.store(true, Ordering::Relaxed);
-            let starved = ops.fault_page(map, 0, false).map(|_| ());
+            let starved = ops.fault_page(map, 0, how).map(|_| ());
             SHORT_FS_STARVED.store(false, Ordering::Relaxed);
             SHORT_FS_BAD_PAGE.store(0, Ordering::Relaxed);
-            let failed = ops.fault_page(map, 0, false).map(|_| ());
+            let failed = ops.fault_page(map, 0, how).map(|_| ());
             SHORT_FS_BAD_PAGE.store(u64::MAX, Ordering::Relaxed);
             let took = u32::from(starved.is_ok()) + u32::from(failed.is_ok());
             filemap::release(map, 1 + took);
@@ -1951,6 +1957,238 @@ pub fn test_filemap_writeback_cut_short_is_tried_again() -> TestResult {
 
 slopos_testing::stest!(
     name = test_filemap_writeback_cut_short_is_tried_again,
+    suite = fs
+);
+
+/// A page a mapping still has when its file is cut is cleared and stays the
+/// file's: it is counted and charged as before, and a file that grows again
+/// has zeros there. One nobody has leaves the set.
+pub fn test_filemap_a_cut_page_reads_zero_and_stays_counted() -> TestResult {
+    if !ensure_mount() {
+        return slopos_testing::fail!("could not build the fixture image");
+    }
+    filemap::drain_pending();
+    let outcome = cut_probe();
+    filemap::drain_pending();
+    drop_file(b"cut");
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => slopos_testing::fail!("{}", why),
+    }
+}
+
+#[inline(never)]
+fn cut_probe() -> Result<(), &'static str> {
+    let inode = seed_file(b"cut", 3 * PAGE, 9)?;
+    let map = filemap::reserve_range(test_fs(), inode, 0, 3, false, AccountId::NONE)
+        .map_err(|_| "reserve_range refused")?;
+    let outcome = (|| {
+        for page in 0..3 {
+            let faulted = filemap::fault_page_in_set(map, page, false);
+            filemap::release(map, 1);
+            faulted.map_err(|_| "a fault failed")?;
+        }
+        let held = |page| {
+            let mut frame = [const { None }; 1];
+            filemap::resident_in_set(map, page, &mut frame);
+            let [frame] = frame;
+            frame
+        };
+        let before = filemap::clean_page_count();
+        let mapped: UFrame = held(1).ok_or("a faulted page is not in its set")?;
+        filemap::resize(test_fs(), inode, 100).map_err(|_| "the shrink failed")?;
+        if filemap::clean_page_count() + 1 != before {
+            return Err("the shrink kept or lost the wrong pages");
+        }
+        filemap::resize(test_fs(), inode, 3 * PAGE as u64).map_err(|_| "the growth failed")?;
+        let mut bytes = [1u8; 64];
+        let read = mapped.read_bytes(0, &mut bytes).is_ok();
+        if !read || bytes != [0; 64] {
+            return Err("a cut page kept its bytes");
+        }
+        if held(1).is_none() || held(2).is_some() {
+            return Err("the set holds the wrong pages after the cut");
+        }
+        let first = held(0).ok_or("the page the cut kept is gone")?;
+        let read = first.read_bytes(100, &mut bytes).is_ok();
+        if !read || bytes != [0; 64] {
+            return Err("the last page kept bytes past the end");
+        }
+        Ok(())
+    })();
+    filemap::release(map, 3);
+    outcome
+}
+
+slopos_testing::stest!(
+    name = test_filemap_a_cut_page_reads_zero_and_stays_counted,
+    suite = fs
+);
+
+/// A file as large as asked whose every page names itself, read from nowhere.
+struct NumberedFs;
+
+static NUMBERED_FS: NumberedFs = NumberedFs;
+
+/// Four times what [`LENT_CEILING`] lets stay.
+const NUMBERED_PAGES: usize = 4 * LENT_CEILING;
+const LENT_CEILING: usize = 96;
+
+impl FileSystem for NumberedFs {
+    fn name(&self) -> &'static str {
+        "numbered"
+    }
+
+    fn root_inode(&self) -> InodeId {
+        2
+    }
+
+    fn lookup(&self, _: InodeId, _: &[u8]) -> VfsResult<InodeId> {
+        Err(VfsError::NotFound)
+    }
+
+    fn stat(&self, inode: InodeId) -> VfsResult<FileStat> {
+        Ok(FileStat::new_file(inode, (NUMBERED_PAGES * PAGE) as u64))
+    }
+
+    fn read(&self, _: InodeId, _: u64, _: &mut [u8]) -> VfsResult<usize> {
+        Err(VfsError::NotSupported)
+    }
+
+    fn read_pages(&self, _: InodeId, offset: u64, pages: &mut [&mut [u8]]) -> VfsResult<usize> {
+        for (page, out) in (offset / PAGE as u64..).zip(pages.iter_mut()) {
+            for word in out.chunks_exact_mut(8) {
+                word.copy_from_slice(&(page + 1).to_le_bytes());
+            }
+        }
+        Ok(pages.len() * PAGE)
+    }
+
+    fn write(&self, _: InodeId, _: u64, _: &[u8]) -> VfsResult<usize> {
+        Err(VfsError::ReadOnly)
+    }
+
+    fn create_owned(
+        &self,
+        _: InodeId,
+        _: &[u8],
+        _: FileType,
+        _: crate::vfs::Owner,
+        _: u16,
+    ) -> VfsResult<InodeId> {
+        Err(VfsError::ReadOnly)
+    }
+
+    fn unlink(&self, _: InodeId, _: &[u8]) -> VfsResult<()> {
+        Err(VfsError::ReadOnly)
+    }
+
+    fn readdir(
+        &self,
+        _: InodeId,
+        _: usize,
+        _: &mut dyn FnMut(&[u8], InodeId, FileType) -> bool,
+    ) -> VfsResult<usize> {
+        Ok(0)
+    }
+}
+
+/// A process reads a mapped file four times what file pages may fill. Every
+/// page holds its own bytes, and room is made by taking pages back, not by
+/// going over.
+pub fn test_filemap_a_mapping_may_be_larger_than_its_share() -> TestResult {
+    // The kernel phase runs before boot publishes either.
+    slopos_mm::filemap_hook::filemap_register_ops(filemap::filemap_ops());
+    filemap::reclaim::start();
+    filemap::drain_pending();
+    filemap::drop_idle_sets();
+    let kept = filemap::clean_page_count();
+    let freed = filemap::reclaim::freed_pages();
+    let previous = filemap::set_page_ceiling_for_test(kept + LENT_CEILING as u32);
+    let outcome = read_numbered_file();
+    let over = filemap::clean_page_count().saturating_sub(kept + LENT_CEILING as u32);
+    filemap::set_page_ceiling_for_test(previous);
+    filemap::drain_pending();
+    filemap::forget_inode(&NUMBERED_FS, NUMBERED_INODE);
+    let freed = filemap::reclaim::freed_pages() - freed;
+    if let Err(why) = outcome {
+        return slopos_testing::fail!("{}", why);
+    }
+    if over != 0 || freed < (NUMBERED_PAGES - LENT_CEILING) as u64 {
+        return slopos_testing::fail!("{} pages over the share, {} taken back", over, freed);
+    }
+    TestResult::Pass
+}
+
+const NUMBERED_INODE: InodeId = 7;
+
+/// This phase has no task to put to sleep, so a fault here goes over a full share
+/// instead of waiting. Wait for it.
+fn wait_for_room() -> Result<(), &'static str> {
+    let clock = slopos_kernel_services::clock::uptime_ms;
+    let until = clock() + 5_000;
+    while filemap::clean_page_count() >= filemap::page_ceiling() {
+        if clock() > until {
+            return Err("no page was taken back in five seconds");
+        }
+        core::hint::spin_loop();
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn read_numbered_file() -> Result<(), &'static str> {
+    use slopos_abi::syscall::{MAP_PRIVATE, PROT_READ};
+    use slopos_mm::page_fault::{FileIo, populate_user_range_for_read};
+    use slopos_mm::process_vm;
+
+    let vm = process_vm::create_process_vm_ref().ok_or("no address space")?;
+    let process = slopos_ostd::process::ProcessId::resolve(vm.process_id).ok_or("no process")?;
+    let packed = process_vm::pack_process_vm_handle(vm.handle);
+    let len = (NUMBERED_PAGES * PAGE) as u64;
+    let outcome = (|| {
+        let map = filemap::reserve_range(
+            &NUMBERED_FS,
+            NUMBERED_INODE,
+            0,
+            NUMBERED_PAGES as u32,
+            false,
+            process.account(),
+        )
+        .map_err(|_| "reserve_range refused")?;
+        let base =
+            process_vm::process_vm_mmap_file(process, 0, len, PROT_READ, MAP_PRIVATE, map, 0, true);
+        filemap::release(map, NUMBERED_PAGES as u32);
+        if base == 0 {
+            return Err("the mapping was refused");
+        }
+        for page in 0..NUMBERED_PAGES as u64 {
+            wait_for_room()?;
+            let va = base + page * PAGE as u64;
+            if !populate_user_range_for_read(packed, va, PAGE as u64, 1, FileIo::Read) {
+                return Err("a fault on the mapping failed");
+            }
+            let pa = slopos_abi::addr::PhysAddr::new(process_vm::process_vm_user_va_to_paddr(
+                process, va,
+            ));
+            // Taken back already is no failure; holding another page's bytes is.
+            let mut word = [0u8; 8];
+            if !pa.is_null()
+                && slopos_mm::hhdm::PhysAddrHhdm::try_to_virt(pa)
+                    .is_some_and(|va| slopos_ostd::mm::hhdm_bytes::read_bytes(va, 0, &mut word))
+                && u64::from_le_bytes(word) != page + 1
+            {
+                return Err("a page held another page's bytes");
+            }
+        }
+        Ok(())
+    })();
+    process_vm::destroy_process_vm(process);
+    outcome
+}
+
+slopos_testing::stest!(
+    name = test_filemap_a_mapping_may_be_larger_than_its_share,
     suite = fs
 );
 

@@ -41,7 +41,8 @@
   and `resident`), not the set's word for it.
 - **A file fault that finds no frame is out of memory**, like any other: it
   reaches reclaim and the killer, whether the file read, the page tables or the
-  page itself went short. A full share still ends the process.
+  page itself went short. A full share of clean pages is waited for; one of
+  written pages ends the process.
 - **`fork` takes the child's references on files and memfds under the parent's
   lock** (`ForkedBacking`), and gives them back if the fork fails.
 - **A futex word under a bucket's lock may be absent**: the lock is dropped, the
@@ -50,3 +51,20 @@
   11, the last free software bit). A fork copies the mark, a copy-on-write
   break drops it. Only a marked leaf the process cannot store through may be
   taken (`user_mappings::age_set_pages_4kb`).
+- **`reclaimd` takes clean file pages back** (`fs/src/filemap/reclaim.rs`), in
+  two steps: `process_vm::trim_file_pages` takes unused leaves from processes by
+  their accessed bit, and a page whose only reference is its set's is freed once
+  every CPU has flushed since it was last mapped. It does no I/O and waits for
+  nobody. Whoever holds a set's page across a sleep holds its `UFrame`.
+- **So a read-only file page a process has touched may be gone again.** A copy
+  under a spinlock or a preemption guard cannot bring it in: make the page
+  present for writing first, or let the lock go and look again.
+- **Clean and written pages have a ceiling each**, a quarter of usable memory. A
+  clean page is charged to nobody. A set a writable shared mapping has touched
+  keeps its pages and is charged to the writer (`PinnedBytes`). A fault at the
+  clean ceiling waits, and goes over it after five seconds.
+- **The killer weighs frames without file pages the victim cannot store to**
+  (`VmSpace::revocable_pages`), and has a third trigger, `Thrashing`: two
+  windows of four seconds in which the tasks short of memory lost over 60 % of
+  their time to it (`mm/src/pressure.rs`, `reclaim-core`).
+- The table of `KernelIo` threads holds 12 (`MAX_KERNEL_IO_STOPS`).

@@ -21,4 +21,5 @@ test-hooks = ["slopos-ostd/test-helpers"]
 slopos-abi = { workspace = true }
 slopos-kernel-services = { workspace = true }
 slopos-ostd = { workspace = true }
+slopos-reclaim-core = { workspace = true }
 slopos-testing = { workspace = true }

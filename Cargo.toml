@@ -163,6 +163,7 @@ slopos-rtl8168-core = { path = "rtl8168-core" }
 slopos-usb-core = { path = "usb-core" }
 slopos-hid-core = { path = "hid-core" }
 slopos-cpufreq-core = { path = "cpufreq-core" }
+slopos-reclaim-core = { path = "reclaim-core" }
 slopos-ext4-core = { path = "ext4-core" }
 slopos-tls-core = { path = "tls-core" }
 slopos-verity-core = { path = "verity-core" }

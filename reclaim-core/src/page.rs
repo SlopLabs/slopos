@@ -9,6 +9,11 @@ const CODE: u64 = 1 << 2;
 const QUIET: u64 = 1 << 3;
 /// Also kept in an evicted page's slot, beside its stamp.
 const RETURNED: u64 = 1 << 4;
+/// Which batch a quiet page waits in.
+const BATCH_SHIFT: u32 = 5;
+const BATCH_MASK: u64 = 0b11 << BATCH_SHIFT;
+/// Batches a page can wait in, so how many may wait at once.
+pub const BATCHES: usize = 4;
 /// Set in no frame's address: the slot holds a stamp.
 const EVICTED: u64 = 1 << 63;
 const STAMP_SHIFT: u32 = 12;
@@ -129,20 +134,38 @@ impl Slot {
         if self.0 & (YOUNG | CODE) != 0 {
             self.0 |= ACTIVE;
         }
-        self.0 = (self.0 | YOUNG) & !QUIET;
+        self.0 |= YOUNG;
+        self.found()
+    }
+
+    /// Somebody looked the page up, to map it or to read it. It is not going
+    /// any more, though nobody is known to have used it.
+    pub fn found(mut self) -> Slot {
+        if self.frame().is_some() {
+            self.0 &= !(QUIET | BATCH_MASK);
+        }
         self
     }
 
-    /// Nobody maps the page and it waits for every CPU to have flushed.
-    pub fn quieted(mut self) -> Slot {
+    /// Nobody maps the page, and it waits in `batch` for every CPU to have
+    /// flushed. Which batch, since a page found and quiet again waits for its
+    /// new one: the old one, answered already, says nothing about what was
+    /// mapped since.
+    pub fn quieted(mut self, batch: usize) -> Slot {
+        debug_assert!(batch < BATCHES);
         if self.frame().is_some() {
-            self.0 |= QUIET;
+            self.0 = (self.0 & !BATCH_MASK) | QUIET | ((batch as u64) << BATCH_SHIFT);
         }
         self
     }
 
     pub fn is_quiet(self) -> bool {
         self.0 & QUIET != 0
+    }
+
+    /// Whether the page has waited in `batch` without a break.
+    pub fn waits_in(self, batch: usize) -> bool {
+        self.is_quiet() && (self.0 & BATCH_MASK) >> BATCH_SHIFT == batch as u64
     }
 
     pub fn is_active(self) -> bool {
@@ -230,9 +253,12 @@ mod tests {
 
     #[test]
     fn a_lookup_ends_quiet() {
-        let quiet = fresh(false, false).quieted();
-        assert!(quiet.is_quiet());
+        let quiet = fresh(false, false).quieted(2);
+        assert!(quiet.waits_in(2) && !quiet.waits_in(1));
         assert!(!quiet.seen().is_quiet());
+        let again = quiet.found().quieted(3);
+        assert!(again.waits_in(3) && !again.waits_in(2));
+        assert_eq!(again.frame(), Some(FRAME));
     }
 
     #[test]
@@ -268,7 +294,7 @@ mod tests {
     #[test]
     fn an_empty_slot_has_no_age() {
         assert_eq!(Slot::EMPTY.seen(), Slot::EMPTY);
-        assert_eq!(Slot::EMPTY.quieted(), Slot::EMPTY);
+        assert_eq!(Slot::EMPTY.quieted(1), Slot::EMPTY);
         assert_eq!(Slot::EMPTY.evicted_at(), None);
     }
 }

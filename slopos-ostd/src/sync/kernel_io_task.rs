@@ -509,7 +509,7 @@ fn hold_frozen(stop: &KernelIoStop) -> bool {
     !matches!(outcome, Err(WaitAbort::NoRuntime))
 }
 
-pub const MAX_KERNEL_IO_STOPS: usize = 8;
+pub const MAX_KERNEL_IO_STOPS: usize = 12;
 
 struct StopRegistry {
     entries: [Option<&'static KernelIoStop>; MAX_KERNEL_IO_STOPS],

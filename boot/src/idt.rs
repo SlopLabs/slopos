@@ -635,7 +635,7 @@ fn handle_page_fault(
     if let slopos_mm::page_fault::FaultOutcome::OutOfMemory(trigger) = outcome {
         irq_nest.leave();
         cpu::enable_interrupts();
-        outcome = slopos_mm::page_fault::out_of_memory_fault(trigger);
+        outcome = slopos_mm::page_fault::out_of_memory_fault(trigger, fault_addr);
         cpu::disable_interrupts();
         irq_nest.reenter();
     }

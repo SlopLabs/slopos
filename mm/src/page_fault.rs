@@ -2,15 +2,18 @@ use slopos_abi::addr::VirtAddr;
 use slopos_abi::task::TaskFaultReason;
 use slopos_ostd::handle::HandleError;
 use slopos_ostd::mm::KArc;
+use slopos_ostd::mm::frame::AnonymousMeta;
+use slopos_ostd::mm::uframe::UFrame;
 use slopos_ostd::mm::vm_space::VmSpace;
 use slopos_ostd::sync::wait_queue::current_task_is_killed;
 use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, WaitAbort, WaitQueue};
 use slopos_ostd::{klog_info, klog_warn, lock_class};
 
 use crate::error::MmError;
-use crate::filemap_hook::FilePageError;
+use crate::filemap_hook::{FilePageError, HowFaulted, Made, Room};
 use crate::oom::{OomTrigger, OomVerdict};
 use crate::paging_defs::PAGE_SIZE_4KB;
+use crate::pressure::{self, waited_too_long};
 use crate::process_vm::ProcessVm;
 use crate::user_mappings::{is_cow, leaf_property_4kb};
 use crate::{cow, demand, filemap_hook, oom, process_vm};
@@ -50,8 +53,8 @@ fn no_page(err: MmError) -> Option<FaultOutcome> {
 /// Run the OOM killer for a write that found no page, then let the write
 /// retry. **Blocks**, so the caller must have opened the window, as for
 /// [`complete_file_fault`]. Fatal only when nothing is left to kill.
-pub fn out_of_memory_fault(trigger: OomTrigger) -> FaultOutcome {
-    match oom::out_of_memory(trigger) {
+pub fn out_of_memory_fault(trigger: OomTrigger, fault_addr: u64) -> FaultOutcome {
+    match oom::out_of_memory(trigger, fault_addr & !(PAGE_SIZE_4KB - 1)) {
         OomVerdict::Retry => FaultOutcome::Retry,
         OomVerdict::Unresolved => FaultOutcome::Fatal(TaskFaultReason::UserOom),
     }
@@ -301,21 +304,9 @@ pub fn complete_file_fault(
         return FaultOutcome::Fatal(TaskFaultReason::UserPage);
     };
 
-    let cached = match filemap_hook::filemap_fault_page(plan.map, plan.page_index, plan.read_around)
-    {
-        Ok(frame) => frame,
-        Err(FilePageError::Interrupted) => return FaultOutcome::Interrupted,
-        Err(FilePageError::NoMemory) => return FaultOutcome::OutOfMemory(OomTrigger::Frames),
-        Err(FilePageError::Refused(errno)) => {
-            klog_info!(
-                "PF: file page {} for task {} at cr2=0x{:x} refused: errno {}",
-                plan.page_index,
-                task_id,
-                fault_addr,
-                errno.raw()
-            );
-            return FaultOutcome::Fatal(TaskFaultReason::UserPage);
-        }
+    let (cached, thrashing) = match read_file_page(plan, fault_addr, task_id) {
+        Ok(page) => page,
+        Err(outcome) => return outcome,
     };
 
     let mut around = [const { None }; demand::FAULT_AROUND_PAGES];
@@ -327,6 +318,8 @@ pub fn complete_file_fault(
         fault_addr,
         |vs, map, (start, end), region| {
             demand::install_file_page(vs, map, start, plan, cached, &region)?;
+            // Or a trim before the access takes it for one nobody uses.
+            let _ = crate::user_mappings::mark_used_4kb(vs, VirtAddr::new(plan.aligned_addr));
             demand::map_resident_around(vs, start, end, plan, first, &mut around, &region);
             Ok(())
         },
@@ -334,6 +327,11 @@ pub fn complete_file_fault(
 
     // Balances the reference the read took to hold the set across the install.
     filemap_hook::filemap_release(plan.map, 1);
+    // Taken again and again, the page is here: what must change is who shares
+    // the memory. With nobody to end, the task goes on, slowly.
+    if thrashing {
+        let _ = oom::out_of_memory(OomTrigger::Thrashing, plan.aligned_addr);
+    }
 
     match installed {
         Ok(Ok(())) => FaultOutcome::Resolved,
@@ -342,6 +340,68 @@ pub fn complete_file_fault(
         Err(err) => {
             report_unresolvable_address_space(err, task_id, fault_addr);
             FaultOutcome::Fatal(TaskFaultReason::UserPage)
+        }
+    }
+}
+
+/// How long one wait for room sleeps before the time lost is counted.
+const ROOM_WAIT_MS: u64 = 250;
+
+/// The planned page, held, and whether the machine does little but bring back
+/// pages it had. While file pages fill their share the task waits for some to
+/// go; one that waited its share takes the page over it, since a full share is
+/// no shortage of frames.
+fn read_file_page(
+    plan: &demand::FileFaultPlan,
+    fault_addr: u64,
+    task_id: u32,
+) -> Result<(UFrame<AnonymousMeta>, bool), FaultOutcome> {
+    let now = slopos_kernel_services::clock::uptime_ms;
+    let mut how = HowFaulted {
+        read_around: plan.read_around,
+        over_share: false,
+    };
+    let first = now();
+    loop {
+        let began = now();
+        match filemap_hook::filemap_fault_page(plan.map, plan.page_index, how) {
+            Ok(page) => {
+                // A page the kernel can have by going over its share is no
+                // reason to end anybody.
+                let thrashing = page.went_round
+                    && pressure::lost(task_id, began, now())
+                    && !crate::page_alloc::has_spare_frames();
+                return Ok((page.frame, thrashing));
+            }
+            Err(FilePageError::Interrupted) => return Err(FaultOutcome::Interrupted),
+            Err(FilePageError::NoMemory) => {
+                return Err(FaultOutcome::OutOfMemory(OomTrigger::Frames));
+            }
+            Err(FilePageError::Full) if !how.over_share => {
+                let waited_its_share = pressure::refused(task_id, plan.aligned_addr, began)
+                    || waited_too_long(first, began);
+                let made = filemap_hook::filemap_make_room(Room::FilePages, ROOM_WAIT_MS);
+                let thrashing = pressure::lost(task_id, began, now());
+                match made {
+                    Made::Killed => return Err(FaultOutcome::Interrupted),
+                    Made::Nothing => how.over_share = true,
+                    Made::Room | Made::Waiting => how.over_share = waited_its_share || thrashing,
+                }
+            }
+            Err(refused) => {
+                let errno = match refused {
+                    FilePageError::Refused(errno) => errno,
+                    _ => slopos_abi::Errno::ENOMEM,
+                };
+                klog_info!(
+                    "PF: file page {} for task {} at cr2=0x{:x} refused: errno {}",
+                    plan.page_index,
+                    task_id,
+                    fault_addr,
+                    errno.raw()
+                );
+                return Err(FaultOutcome::Fatal(TaskFaultReason::UserPage));
+            }
         }
     }
 }
@@ -384,7 +444,7 @@ fn resolve_for_populate(
         // The killer has already waited for memory, so the page is looked at
         // again at once, unless the wait ended in this task's own kill.
         FaultOutcome::OutOfMemory(trigger) if io == FileIo::Read => {
-            match out_of_memory_fault(trigger) {
+            match out_of_memory_fault(trigger, page) {
                 FaultOutcome::Retry if !current_task_is_killed() => PopulateStep::Resolved,
                 _ => PopulateStep::GiveUp,
             }

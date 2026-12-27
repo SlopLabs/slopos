@@ -40,10 +40,10 @@
   not a failed device.
 - **A writeback cut short by a kill or a shortage stays queued**; only one the
   filesystem refused drops the pages.
-- **Every change of length goes through `filemap::resize`.** Growing keeps the
-  set; shrinking writes back what stays, truncates, then forgets the set. Unlike
-  Linux, a mapping made before a shrink keeps its old pages, and its later
-  stores reach nobody.
+- **Every change of length goes through `filemap::resize`**, and the set stays.
+  Shrinking writes back what stays, truncates, then clears the pages past the
+  end. Unlike Linux, a page a mapping already has there reads as zeros instead
+  of raising `SIGBUS`.
 - Pages to bring up: `architecture/filesystem` (the table under "When a disk
   mounts read-only"), `architecture/storage` ("Disks that come and go": a
   pulled stick turns read-only at its first failed write, not at a read).

@@ -9,7 +9,7 @@ use slopos_ostd::mm::KArc;
 use slopos_ostd::mm::frame::{AnonymousMeta, FrameReturnBatch, RingMeta};
 use slopos_ostd::mm::page_property::PageProperty;
 use slopos_ostd::mm::uframe::{AnyUFrameMeta, UFrame};
-use slopos_ostd::mm::vm_space::{MapError, VmSpace};
+use slopos_ostd::mm::vm_space::{LeafAge, MapError, VmSpace};
 use slopos_ostd::panic::AbortOnUnwind;
 use slopos_ostd::process::quota::Reservation;
 use slopos_ostd::process::{AccountId, Process, ProcessId, Program};
@@ -112,8 +112,11 @@ impl ProcessVm {
     /// `ResidentPages` ledger: one relaxed load, and a charge adjustment only
     /// when it moved.
     fn sync_resident_charge(&mut self) {
-        let resident = self.vm_space.as_ref().map_or(0, |vs| vs.resident_pages());
-        self.vma_map.sync_resident(resident);
+        let (resident, of_files) = self
+            .vm_space
+            .as_ref()
+            .map_or((0, 0), |vs| (vs.resident_pages(), vs.revocable_pages()));
+        self.vma_map.sync_resident(resident, of_files);
     }
 }
 
@@ -948,7 +951,7 @@ fn teardown_inner_mappings(inner: &mut ProcessVm, key: TlbProcessKey) {
     inner.vma_map.drain(|start, end, region| {
         let _ = dec_removed_shared_mapcount(start, end, region);
     });
-    inner.vma_map.sync_resident(0);
+    inner.vma_map.sync_resident(0, 0);
     inner.heap_end = inner.heap_start;
     inner.heap_break = inner.heap_start;
 }
@@ -1953,6 +1956,133 @@ pub(crate) fn for_each_bound(mut f: impl FnMut(Handle<ProcessVm>, &KArc<Process>
             f(handle, &process);
         }
     }
+}
+
+/// One page of a file a process maps, as [`trim_file_pages`] found it.
+#[derive(Clone, Copy)]
+pub struct AgedPage {
+    pub map: FileMapRef,
+    pub page: u64,
+    /// Used since the last look.
+    pub used: bool,
+}
+
+/// Where the next [`trim_file_pages`] goes on: an address in one slot.
+#[derive(Clone, Copy, Default)]
+pub struct TrimCursor {
+    slot: usize,
+    addr: u64,
+    passed_over: bool,
+}
+
+impl TrimCursor {
+    /// Whether a process was left alone because it was in use.
+    pub fn passed_over(&self) -> bool {
+        self.passed_over
+    }
+}
+
+/// Pages of address space one [`trim_file_pages`] looks at, with interrupts off.
+pub const TRIM_SPAN_PAGES: usize = 128;
+
+/// Look at the file pages in the next span of some process: rest the ones used
+/// since the last look, and take the others from the process. Every page looked
+/// at goes to `seen`; the frames taken go to `taken`, to be dropped once this
+/// has let the process go. Both have room for [`TRIM_SPAN_PAGES`] and are
+/// empty.
+///
+/// `false` once every process has been passed over. Waits for nobody: a process
+/// whose lock or address space is in use is left for the next round.
+pub fn trim_file_pages(
+    at: &mut TrimCursor,
+    seen: &mut KVec<AgedPage>,
+    taken: &mut KVec<UFrame<AnonymousMeta>>,
+) -> bool {
+    while let Some(vm) = PROCESS_VMS.get(at.slot) {
+        let more = match vm.raw().try_lock() {
+            Some(mut guard) => trim_span(&mut guard, at, seen, taken),
+            None => {
+                at.passed_over = true;
+                false
+            }
+        };
+        if more {
+            return true;
+        }
+        at.slot += 1;
+        at.addr = 0;
+    }
+    false
+}
+
+/// [`trim_file_pages`] in one process, from the cursor on. `false` when it has no
+/// file page left there.
+fn trim_span(
+    vm: &mut ProcessVm,
+    at: &mut TrimCursor,
+    seen: &mut KVec<AgedPage>,
+    taken: &mut KVec<UFrame<AnonymousMeta>>,
+) -> bool {
+    let ProcessVm {
+        vm_space, vma_map, ..
+    } = vm;
+    let Some(vm_space) = vm_space.as_mut() else {
+        return false;
+    };
+    if !crate::user_mappings::vm_space_is_exclusive(vm_space) {
+        at.passed_over = true;
+        return false;
+    }
+    let Some((from, end, region)) = next_file_leaf(vma_map, vm_space, at.addr) else {
+        return false;
+    };
+    let to = end.min(from.saturating_add(TRIM_SPAN_PAGES as u64 * PAGE_SIZE_4KB));
+    let page_of = |va: u64| region.1.file_page_at((va - region.0) / PAGE_SIZE_4KB);
+    let _ = crate::user_mappings::age_set_pages_4kb(
+        vm_space,
+        VirtAddr::new(from),
+        VirtAddr::new(to),
+        |va, _, used| match page_of(va.as_u64()) {
+            Some((map, page, _)) if seen.push(AgedPage { map, page, used }).is_ok() => {
+                if used {
+                    LeafAge::Rest
+                } else {
+                    LeafAge::Take
+                }
+            }
+            _ => LeafAge::Keep,
+        },
+        |_, _, frame| {
+            // Room for the span was made, so nothing is dropped in here.
+            let _ = taken.push(frame);
+        },
+    );
+    at.addr = to;
+    vm.sync_resident_charge();
+    true
+}
+
+/// The first page at or past `from` that is mapped from a file through a region
+/// the process may not store to: its address, its region's end, and the
+/// region's start with the region.
+fn next_file_leaf<'m>(
+    map: &'m VmaMap,
+    vm_space: &KArc<VmSpace>,
+    from: u64,
+) -> Option<(u64, u64, (u64, &'m VmaRegion))> {
+    map.iter_from(from).find_map(|(start, end, region)| {
+        region.filemap_ref()?;
+        if region.is_shared() && region.protection.write {
+            return None;
+        }
+        let (va, _, _) = crate::user_mappings::next_leaf_4kb(
+            vm_space,
+            VirtAddr::new(start.max(from)),
+            VirtAddr::new(end),
+        )
+        .ok()??;
+        Some((va.as_u64(), end, (start, region)))
+    })
 }
 
 /// Whether the address space `handle` named has been torn down, and with it

@@ -496,16 +496,19 @@ impl VmaMap {
     }
 
     /// Bring the resident charge in line with the address space's own count of
-    /// present user leaves, less those of the objects it borrows. Charged to
-    /// the mapper, a shared page would let any process that can hand another a
-    /// memfd make that process the heaviest.
+    /// present user leaves, less those of the objects it borrows and those over
+    /// a file's page set: what its end would give back. Charged to the mapper,
+    /// a shared page would let any process that can hand another a memfd make
+    /// that process the heaviest, and a file's page goes without anybody's end.
     ///
     /// Called leaving every hold of the per-process lock, so the ledger lags a
     /// mapping change by at most one hold. The axis is unlimited by default: a
     /// report of what is held, not a second ceiling on top of `Pages`.
-    pub fn sync_resident(&mut self, resident: u32) {
+    pub fn sync_resident(&mut self, resident: u32, of_files: u32) {
         self.peak_resident = self.peak_resident.max(resident);
-        let own = resident.saturating_sub(self.borrowed_pages);
+        let own = resident
+            .saturating_sub(self.borrowed_pages)
+            .saturating_sub(of_files);
         let held = self.resident.amount();
         if own > held {
             if let Ok(reservation) = try_charge::<ResidentPagesAxis>(self.account, own - held) {
@@ -922,6 +925,16 @@ impl VmaMap {
     pub fn iter(&self) -> impl Iterator<Item = (u64, u64, &VmaRegion)> {
         self.map
             .iter()
+            .map(|entry| (*entry.0, entry.1.0, &entry.1.1))
+    }
+
+    /// [`Self::iter`] from the region that contains `addr`, or the next one.
+    pub fn iter_from(&self, addr: u64) -> impl Iterator<Item = (u64, u64, &VmaRegion)> {
+        let first = self
+            .find_containing(addr)
+            .map_or(addr, |(start, _, _)| start);
+        self.map
+            .range(first..)
             .map(|entry| (*entry.0, entry.1.0, &entry.1.1))
     }
 

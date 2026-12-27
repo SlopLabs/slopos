@@ -76,9 +76,13 @@ impl ProcessVmGuard {
         let Some(plan) = planned else {
             return Ok(());
         };
-        let cached =
-            crate::filemap_hook::filemap_fault_page(plan.map, plan.page_index, plan.read_around)
-                .map_err(|_| MmError::MappingFailed)?;
+        let how = crate::filemap_hook::HowFaulted {
+            read_around: plan.read_around,
+            over_share: false,
+        };
+        let cached = crate::filemap_hook::filemap_fault_page(plan.map, plan.page_index, how)
+            .map_err(|_| MmError::MappingFailed)?
+            .frame;
         let installed = crate::process_vm::process_vm_handle(self.process)
             .ok_or(HandleError::NoEntry)
             .and_then(|handle| {

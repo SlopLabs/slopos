@@ -1580,6 +1580,8 @@ kernel	slopos_fs::tests::ext4::test_ext4_inode_checksum_is_verified
 kernel	slopos_fs::tests::ext4::test_ext4_inode_flags_honour_the_seal
 kernel	slopos_fs::tests::ext4::test_ext4_replay_rereads_the_superblock
 kernel	slopos_fs::tests::ext4::test_ext4_times_carry_nanoseconds
+kernel	slopos_fs::tests::filemap::test_filemap_a_cut_page_reads_zero_and_stays_counted
+kernel	slopos_fs::tests::filemap::test_filemap_a_mapping_may_be_larger_than_its_share
 kernel	slopos_fs::tests::filemap::test_filemap_a_seal_holds_against_the_page_set
 kernel	slopos_fs::tests::filemap::test_filemap_exec_fault_reads_the_window_around_it
 kernel	slopos_fs::tests::filemap::test_filemap_fault_on_a_parked_set_holds_its_frames

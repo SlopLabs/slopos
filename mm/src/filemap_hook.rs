@@ -22,9 +22,53 @@ pub enum FilePageError {
     Interrupted,
     /// The allocator had no frame: reclaim and the OOM killer can find one.
     NoMemory,
+    /// File pages fill their share of memory, and some of them can go:
+    /// [`FileMapOps::make_room`].
+    Full,
     /// Nothing that comes free would change it: past the end, a failed read, a
     /// share that is full.
     Refused(slopos_abi::Errno),
+}
+
+/// What a wait for memory is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    /// File pages below their share.
+    FilePages,
+    /// Frames in the allocator.
+    Frames,
+}
+
+/// How a wait for memory ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    /// There is some, or was: try again.
+    Room,
+    /// Not yet, but pages are on their way.
+    Waiting,
+    /// No page can go.
+    Nothing,
+    /// The waiting task was killed.
+    Killed,
+}
+
+/// How a fault wants its page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HowFaulted {
+    /// Read the aligned window around the page rather than the pages after it,
+    /// for a mapping whose faults come in no order, as text's do.
+    pub read_around: bool,
+    /// Take the page though file pages fill their share.
+    pub over_share: bool,
+}
+
+/// A file's page handed to a fault.
+#[derive(Debug)]
+pub struct FaultedPage {
+    pub frame: UFrame,
+    /// It was read in, and had gone and come back before: work done twice for
+    /// want of memory.
+    pub went_round: bool,
 }
 
 /// Implemented by the filesystem's page-set registry.
@@ -52,16 +96,18 @@ pub trait FileMapOps: Sync {
     /// Populate one page of the set — `page_index` absolute within the file —
     /// and answer its frame, held, with one extra page reference taken on the
     /// set, which the caller balances with [`release`](Self::release).
-    /// `read_around` reads the aligned window around the page rather than the
-    /// pages after it, for a mapping whose faults come in no order, as text's do.
     ///
     /// Blocks, so the caller must have dropped the per-process lock.
     fn fault_page(
         &self,
         map: FileMapRef,
         page_index: u64,
-        read_around: bool,
-    ) -> Result<UFrame, FilePageError>;
+        how: HowFaulted,
+    ) -> Result<FaultedPage, FilePageError>;
+
+    /// Have pages nobody uses taken back, and wait up to `wait_ms` for it.
+    /// Blocks, with no lock held.
+    fn make_room(&self, room: Room, wait_ms: u64) -> Made;
 
     /// The frames the set holds for `out.len()` pages from `first_page`, each
     /// held by the answer, `None` where the set has none. Reads nothing.
@@ -120,10 +166,15 @@ pub fn filemap_resident(map: FileMapRef, first_page: u64, out: &mut [Option<UFra
 pub fn filemap_fault_page(
     map: FileMapRef,
     page_index: u64,
-    read_around: bool,
-) -> Result<UFrame, FilePageError> {
+    how: HowFaulted,
+) -> Result<FaultedPage, FilePageError> {
     match ops() {
-        Some(o) => o.fault_page(map, page_index, read_around),
+        Some(o) => o.fault_page(map, page_index, how),
         None => Err(FilePageError::Refused(slopos_abi::Errno::ENODEV)),
     }
+}
+
+/// [`FileMapOps::make_room`]; `Nothing` when no registry is published.
+pub fn filemap_make_room(room: Room, wait_ms: u64) -> Made {
+    ops().map_or(Made::Nothing, |o| o.make_room(room, wait_ms))
 }

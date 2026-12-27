@@ -16,7 +16,9 @@ use slopos_testing::TestResult;
 use slopos_testing::{assert_test, fail, pass};
 
 use crate::error::MmError;
-use crate::filemap_hook::{FileMapOps, FilePageError, filemap_swap_ops};
+use crate::filemap_hook::{
+    FaultedPage, FileMapOps, FilePageError, HowFaulted, Made, Room, filemap_swap_ops,
+};
 use crate::page_alloc::alloc_kernel_page;
 use crate::process_vm::{process_vm_get_region, process_vm_mmap_file, process_vm_munmap};
 use crate::tests::test_fixtures::ProcessVmGuard;
@@ -71,10 +73,19 @@ impl FileMapOps for CountingOps {
         &self,
         _map: FileMapRef,
         page_index: u64,
-        _: bool,
-    ) -> Result<UFrame, FilePageError> {
+        _: HowFaulted,
+    ) -> Result<FaultedPage, FilePageError> {
         FAULTED.fetch_add(1, Ordering::Relaxed);
-        held_page(page_index).ok_or(FilePageError::Refused(slopos_abi::Errno::EINVAL))
+        let frame =
+            held_page(page_index).ok_or(FilePageError::Refused(slopos_abi::Errno::EINVAL))?;
+        Ok(FaultedPage {
+            frame,
+            went_round: false,
+        })
+    }
+
+    fn make_room(&self, _: Room, _: u64) -> Made {
+        Made::Nothing
     }
 
     fn resident(&self, _map: FileMapRef, first_page: u64, out: &mut [Option<UFrame>]) {

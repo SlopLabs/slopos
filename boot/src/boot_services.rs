@@ -75,6 +75,7 @@ fn register_fs_hooks() {
     slopos_fs::fileio_register_tty_ops(&slopos_drivers::tty_file_ops::TTY_FILE_OPS);
     slopos_fs::fileio_register_socket_ops(&slopos_net::socket_file_ops::SOCKET_FILE_OPS);
     slopos_mm::filemap_hook::filemap_register_ops(slopos_fs::filemap::filemap_ops());
+    slopos_fs::filemap::reclaim::start();
 }
 
 /// The block layer goes in during the *drivers* phase, not with the other FS

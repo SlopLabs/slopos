@@ -30,4 +30,5 @@ slopos-kernel-services = { workspace = true }
 slopos-testing = { workspace = true }
 slopos-mm = { workspace = true }
 slopos-ostd = { workspace = true }
+slopos-reclaim-core = { workspace = true }
 slopos-verity-core = { workspace = true }

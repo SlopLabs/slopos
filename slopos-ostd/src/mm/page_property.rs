@@ -61,6 +61,16 @@ impl PageProperty {
     /// [`CursorMut::unmap`]: crate::mm::vm_space::CursorMut::unmap
     pub const SOFTWARE_NO_FRAME_REF: u8 = 0b010;
 
+    /// `software` bit of a user leaf its consumer can take away and map again
+    /// from what backs it, unless it may be stored through. OSTD only counts
+    /// those it may not, beside the resident set:
+    /// [`VmSpace::revocable_pages`].
+    ///
+    /// PTE bit 11.
+    ///
+    /// [`VmSpace::revocable_pages`]: crate::mm::vm_space::VmSpace::revocable_pages
+    pub const SOFTWARE_REVOCABLE: u8 = 0b100;
+
     pub const KERNEL_RW: Self = Self {
         read: true,
         write: true,

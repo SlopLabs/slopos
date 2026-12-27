@@ -1743,6 +1743,19 @@ fn thread_group_real_parent(is_thread: bool, tgid: u32) -> Option<TaskRef> {
 
 const CLONE_FS_OR_THREAD: u64 = slopos_abi::syscall::CLONE_FS | slopos_abi::syscall::CLONE_THREAD;
 
+fn bring_in_id_word(task: &Task, addr: u64) {
+    use slopos_mm::page_fault::{FileIo, populate_user_range_for_write};
+    if UserPtr::<u32>::try_new(addr).is_ok() {
+        let _ = populate_user_range_for_write(
+            task.process_vm_handle_raw(),
+            addr,
+            core::mem::size_of::<u32>() as u64,
+            task.task_id,
+            FileIo::Read,
+        );
+    }
+}
+
 pub fn task_clone(
     parent: &Task,
     parent_user_ctx: Option<&slopos_ostd::user::context::UserContext>,
@@ -1784,6 +1797,16 @@ pub fn task_clone(
 
     let share_vm = flags & CLONE_VM != 0;
     let is_thread = flags & CLONE_THREAD != 0;
+
+    // The id words are stored under a preemption guard, where a page cannot be
+    // read from its file. Brought in for writing now, they are the process's own
+    // and stay. A bad address is reported by the store.
+    if flags & CLONE_PARENT_SETTID != 0 {
+        bring_in_id_word(parent, parent_tidptr);
+    }
+    if share_vm && flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) != 0 {
+        bring_in_id_word(parent, child_tidptr);
+    }
 
     let mut child_process = if share_vm {
         ProcessResourceLease::none()

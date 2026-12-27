@@ -1941,6 +1941,7 @@ impl Ext4Mount {
 /// filesystem's dirty blocks are as lost as the root's if nobody writes them.
 pub fn ext4_vfs_shutdown_sync() {
     FLUSH_STOP.request();
+    crate::filemap::reclaim::stop();
     // Writeback goes before the syncs below, or a mapped page's bytes are lost
     // and the sync reports a clean image.
     crate::filemap::flush_all();

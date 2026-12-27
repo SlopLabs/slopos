@@ -402,6 +402,7 @@ dependencies = [
  "slopos-kernel-services",
  "slopos-mm",
  "slopos-ostd",
+ "slopos-reclaim-core",
  "slopos-testing",
  "slopos-verity-core",
 ]
@@ -492,6 +493,7 @@ dependencies = [
  "slopos-abi",
  "slopos-kernel-services",
  "slopos-ostd",
+ "slopos-reclaim-core",
  "slopos-testing",
 ]
 
