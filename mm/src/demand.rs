@@ -16,8 +16,8 @@ use crate::paging_defs::PAGE_SIZE_4KB;
 use crate::process_vm;
 use crate::tlb;
 use crate::user_mappings::{
-    cow_marked, map_4kb_user, map_4kb_user_shared, map_each_4kb_user, present_mask_4kb,
-    virt_to_phys_4kb, wait_vm_space_exclusive,
+    cow_marked, map_4kb_user, map_each_4kb_user, present_mask_4kb, virt_to_phys_4kb,
+    wait_vm_space_exclusive,
 };
 use crate::vma_region::{Commit, FileMapRef, RegionPurpose, VmaMap, VmaRegion};
 
@@ -263,14 +263,21 @@ fn place_page(
 
     let prop = region.private_page_property();
     // Sole ref, so dropping the refused frame is the free.
-    if let Err((_, err)) = map_4kb_user(vm_space, VirtAddr::new(aligned_addr), frame, prop) {
-        if err == MapError::WouldBlock {
-            return Err(MmError::Retry);
+    map_4kb_user(vm_space, VirtAddr::new(aligned_addr), frame, prop)
+        .map_err(|(_, err)| map_refused("anonymous page", err))
+}
+
+/// What a refused map means to the fault: page tables short of a frame are
+/// the shortage any other page would have met.
+fn map_refused(what: &str, err: MapError) -> MmError {
+    match err {
+        MapError::WouldBlock => MmError::Retry,
+        MapError::IntermediateAllocFailed => MmError::NoMemory,
+        err => {
+            slopos_ostd::klog_info!("demand: mapping a {} failed: {:?}", what, err);
+            MmError::MappingFailed
         }
-        slopos_ostd::klog_info!("demand::handle_demand_fault: OSTD map failed: {:?}", err);
-        return Err(MmError::MappingFailed);
     }
-    Ok(())
 }
 
 /// What a file-backed fault needs after the per-process lock is dropped.
@@ -349,16 +356,15 @@ fn set_frame_property(region: &VmaRegion, private: bool) -> PageProperty {
 /// still covering the address: the mapping can have been unmapped or replaced
 /// while the read was in flight.
 ///
-/// `cached` is the set's frame, held alive by the caller's extra page
-/// reference. A private mapping copies it into a page of its own only for a
-/// write, charged through `map` when the region pays per page; a read maps the
-/// set's frame copy-on-write.
+/// `cached` is the set's frame. A private mapping copies it into a page of its
+/// own only for a write, charged through `map` when the region pays per page; a
+/// read maps the set's frame copy-on-write.
 pub fn install_file_page(
     vm_space: &mut KArc<VmSpace>,
     map: &mut VmaMap,
     vma_start: u64,
     plan: &FileFaultPlan,
-    cached: PhysAddr,
+    cached: UFrame<AnonymousMeta>,
     region: &VmaRegion,
 ) -> Result<(), MmError> {
     let offset_pages = (plan.aligned_addr.saturating_sub(vma_start)) / PAGE_SIZE_4KB;
@@ -383,24 +389,17 @@ pub fn install_file_page(
     let is_write = plan.error_code & 0x02 != 0;
     if !plan.private || !is_write {
         let prop = set_frame_property(region, plan.private);
-        return match map_4kb_user_shared(vm_space, va, cached, prop) {
-            Ok(()) => {
-                flush_fresh_mapping(vm_space, va);
-                Ok(())
-            }
-            Err(MapError::WouldBlock) => Err(MmError::Retry),
-            Err(err) => {
-                slopos_ostd::klog_info!("demand::install_file_page: shared map failed: {:?}", err);
-                Err(MmError::MappingFailed)
-            }
-        };
+        map_4kb_user(vm_space, va, cached, prop)
+            .map_err(|(_, err)| map_refused("file page", err))?;
+        flush_fresh_mapping(vm_space, va);
+        return Ok(());
     }
 
     let placed = region.charges_placement();
     if placed && map.charge_frames(1).is_err() {
         return Err(MmError::CommitRefused);
     }
-    let installed = install_private_copy(vm_space, va, cached, region);
+    let installed = install_private_copy(vm_space, va, &cached, region);
     if placed && installed.is_err() {
         map.refund_frames(1);
     }
@@ -411,7 +410,7 @@ pub fn install_file_page(
 fn install_private_copy(
     vm_space: &mut KArc<VmSpace>,
     va: VirtAddr,
-    cached: PhysAddr,
+    cached: &UFrame<AnonymousMeta>,
     region: &VmaRegion,
 ) -> Result<(), MmError> {
     let phys = alloc_kernel_page();
@@ -426,24 +425,17 @@ fn install_private_copy(
             return Err(MmError::MappingFailed);
         }
     };
-    let _ = slopos_ostd::mm::hhdm_bytes::copy_page(cached.to_virt(), phys.to_virt());
+    let _ = slopos_ostd::mm::hhdm_bytes::copy_page(cached.paddr().to_virt(), phys.to_virt());
 
-    match map_4kb_user(vm_space, va, frame, region.private_page_property()) {
-        Ok(()) => {
-            flush_fresh_mapping(vm_space, va);
-            Ok(())
-        }
-        Err((_, MapError::WouldBlock)) => Err(MmError::Retry),
-        Err((_, err)) => {
-            slopos_ostd::klog_info!("demand::install_file_page: private map failed: {:?}", err);
-            Err(MmError::MappingFailed)
-        }
-    }
+    map_4kb_user(vm_space, va, frame, region.private_page_property())
+        .map_err(|(_, err)| map_refused("private copy", err))?;
+    flush_fresh_mapping(vm_space, va);
+    Ok(())
 }
 
 /// Map the pages of the fault-around window that the set already holds and
-/// nothing maps yet. `frames[i]` is file page `first_page + i`, each held
-/// alive by the caller's reference on the set. Best effort: a page outside
+/// nothing maps yet. `frames[i]` is file page `first_page + i`; the mapping
+/// takes over the hold of each it maps. Best effort: a page outside
 /// `[vma_start, vma_end)`, one the region no longer maps from this set, or a
 /// refusal from the page tables simply stays absent for its own fault.
 pub fn map_resident_around(
@@ -452,14 +444,15 @@ pub fn map_resident_around(
     vma_end: u64,
     plan: &FileFaultPlan,
     first_page: u64,
-    frames: &[PhysAddr],
+    frames: &mut [Option<UFrame<AnonymousMeta>>],
     region: &VmaRegion,
 ) {
     let prop = set_frame_property(region, plan.private);
-    let mut candidates = [(0u64, PhysAddr::NULL); FAULT_AROUND_PAGES];
+    let mut candidates = [(0u64, 0usize); FAULT_AROUND_PAGES];
     let mut count = 0usize;
-    for (page, &frame) in (first_page..).zip(frames).take(FAULT_AROUND_PAGES) {
-        if frame.is_null() || page == plan.page_index {
+    for (at, frame) in frames.iter().take(FAULT_AROUND_PAGES).enumerate() {
+        let page = first_page + at as u64;
+        if frame.is_none() || page == plan.page_index {
             continue;
         }
         let va = if page >= plan.page_index {
@@ -482,7 +475,7 @@ pub fn map_resident_around(
                 if map == plan.map && index == page && private == plan.private => {}
             _ => continue,
         }
-        candidates[count] = (va, frame);
+        candidates[count] = (va, at);
         count += 1;
     }
     let candidates = &candidates[..count];
@@ -497,8 +490,8 @@ pub fn map_resident_around(
         .iter()
         .filter(|&&(va, _)| present & (1 << ((va - low) / PAGE_SIZE_4KB)) == 0);
     let mut mapped = (u64::MAX, 0u64);
-    let pages = absent.map_while(|&(va, pa)| {
-        let frame = UFrame::<AnonymousMeta>::alias_user_paddr(pa).ok()?;
+    let pages = absent.map_while(|&(va, at)| {
+        let frame = frames[at].take()?;
         mapped = (mapped.0.min(va), va + PAGE_SIZE_4KB);
         Some((VirtAddr::new(va), frame, prop))
     });

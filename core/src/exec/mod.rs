@@ -894,6 +894,7 @@ fn open_executable(path: &[u8], who: &Subject) -> Result<(VfsHandle, u64), Errno
             slopos_fs::VfsError::IsDirectory
             | slopos_fs::VfsError::PermissionDenied
             | slopos_fs::VfsError::NoDevice => Errno::EACCES,
+            slopos_fs::VfsError::NoMemory => Errno::ENOMEM,
             _ => Errno::EIO,
         })?;
 

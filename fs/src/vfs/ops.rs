@@ -6,8 +6,9 @@ use crate::vfs::path::{
 };
 use crate::vfs::perm::{InodePerm, Perm, Subject};
 use crate::vfs::traits::{
-    FileStat, FileSystem, FileType, InodeId, VfsError, VfsResult, same_filesystem,
+    FileStat, FileSystem, FileType, InodeId, Removed, VfsError, VfsResult, Victim, same_filesystem,
 };
+use slopos_ostd::sync::wait_queue::current_task_is_killed;
 
 pub struct VfsHandle {
     pub inode: InodeId,
@@ -527,8 +528,26 @@ pub fn vfs_unlink(path: &[u8]) -> VfsResult<()> {
 }
 
 pub fn vfs_unlink_at(path: &[u8], cwd: &[u8], who: &Subject) -> VfsResult<()> {
-    use crate::vfs::orphan::{DetachPlan, RemovalOutcome, begin_removal, end_removal};
+    until_not_renamed(|| unlink_once(path, cwd, who))
+}
 
+/// Run `attempt` again for as long as the name it looked up named another file
+/// by the time the filesystem took its lock. Each round is another task's
+/// removal or rename done.
+fn until_not_renamed(mut attempt: impl FnMut() -> VfsResult<()>) -> VfsResult<()> {
+    loop {
+        match attempt() {
+            Err(VfsError::Renamed) if current_task_is_killed() => {
+                return Err(VfsError::Interrupted);
+            }
+            Err(VfsError::Renamed) => {}
+            result => return result,
+        }
+    }
+}
+
+#[inline(never)]
+fn unlink_once(path: &[u8], cwd: &[u8], who: &Subject) -> VfsResult<()> {
     if path_is_sealed_at(path, cwd, RESOLVE_NOFOLLOW_FINAL, who) {
         return Err(VfsError::PermissionDenied);
     }
@@ -537,13 +556,11 @@ pub fn vfs_unlink_at(path: &[u8], cwd: &[u8], who: &Subject) -> VfsResult<()> {
     parent.check_writable()?;
     parent.perm.check(who, Perm::Exec)?;
 
-    // A filesystem that reports its own `ENOENT` gives a better error than a
-    // lookup here would.
     let inode = match parent.fs.lookup(parent.inode, name) {
         Ok(inode) => inode,
         Err(VfsError::NotFound) => {
             check_missing_removable(&parent, who)?;
-            return parent.fs.unlink(parent.inode, name);
+            return Err(VfsError::NotFound);
         }
         Err(e) => return Err(e),
     };
@@ -557,59 +574,37 @@ pub fn vfs_unlink_at(path: &[u8], cwd: &[u8], who: &Subject) -> VfsResult<()> {
         return Err(VfsError::IsDirectory);
     }
 
-    if begin_removal(parent.fs, inode) == DetachPlan::FreeNow {
-        let result = detach_unless_linked(parent.fs, inode)
-            .and_then(|linked| Ok((linked, parent.fs.unlink(parent.inode, name)?)));
-        let _ = end_removal(parent.fs, inode, RemovalOutcome::Nothing);
-        return result.map(|(linked, ())| {
-            if linked {
-                forget_if_freed(parent.fs, inode);
-            }
-        });
-    }
-
-    let result = parent.fs.detach(parent.inode, name);
-    let outcome = match result {
-        Ok(Some(_)) => RemovalOutcome::Deferred,
-        Ok(None) => {
-            forget_if_freed(parent.fs, inode);
-            RemovalOutcome::Nothing
-        }
-        Err(_) => RemovalOutcome::Nothing,
-    };
-    // A close that landed inside the scope above is the one case where the
-    // free becomes runnable with nobody left to notice.
-    if end_removal(parent.fs, inode, outcome) {
-        crate::vfs::orphan::drain_or_wake(parent.fs);
-    }
-    result.map(|_| ())
+    removing(parent.fs, inode, |victim| {
+        parent.fs.unlink_victim(parent.inode, name, victim)
+    })
 }
 
-/// Unkey `inode`'s page set ahead of a removal that takes its last name, and
-/// answer whether another name kept it keyed instead. Only for an inode nobody
-/// holds, whose set is then an idle cache with nothing to write back. The
-/// forget must land before the number can be reallocated.
-fn detach_unless_linked(
+/// Take a name from `inode` with `remove`, inside a removal scope: nobody opens
+/// the inode meanwhile, so what `remove` is told of who holds it stays true.
+fn removing(
     fs: &'static dyn crate::vfs::FileSystem,
     inode: InodeId,
-) -> VfsResult<bool> {
-    if fs.stat(inode)?.nlink > 1 {
-        return Ok(true);
-    }
-    crate::filemap::forget_inode(fs, inode);
-    Ok(false)
-}
+    remove: impl FnOnce(Victim) -> VfsResult<Removed>,
+) -> VfsResult<()> {
+    use crate::vfs::orphan::{DetachPlan, RemovalOutcome, begin_removal, end_removal};
 
-/// A removal racing for the other name may have taken the last one from an
-/// inode whose set was left keyed. Forget only: once no name holds the inode,
-/// its blocks are not its own to flush into for long. A stat that fails counts
-/// as freed, since a set left keyed on a freed number attaches to its reuse.
-/// Not for an inode whose free the filesystem deferred: its number stays its
-/// own until the free, which forgets the set itself.
-fn forget_if_freed(fs: &'static dyn crate::vfs::FileSystem, inode: InodeId) {
-    if !fs.stat(inode).is_ok_and(|stat| stat.nlink > 0) {
+    let held = begin_removal(fs, inode) == DetachPlan::Deferred;
+    let result = remove(Victim { inode, held });
+    if result == Ok(Removed::Freed) {
+        // Before the scope ends: the number may name a new file already, and
+        // only the scope keeps that one from being opened and mapped.
         crate::filemap::forget_inode(fs, inode);
     }
+    let outcome = match result {
+        Ok(Removed::Deferred) => RemovalOutcome::Deferred,
+        _ => RemovalOutcome::Nothing,
+    };
+    // A close that landed inside the scope is the one case where the free
+    // becomes runnable with nobody left to notice.
+    if end_removal(fs, inode, outcome) {
+        crate::vfs::orphan::drain_or_wake(fs);
+    }
+    result.map(|_| ())
 }
 
 /// `rmdir(2)`: remove an empty directory. Refuses a mount point outright —
@@ -738,6 +733,17 @@ pub fn vfs_rename_at(
     new_cwd: &[u8],
     who: &Subject,
 ) -> VfsResult<()> {
+    until_not_renamed(|| rename_once(old_path, old_cwd, new_path, new_cwd, who))
+}
+
+#[inline(never)]
+fn rename_once(
+    old_path: &[u8],
+    old_cwd: &[u8],
+    new_path: &[u8],
+    new_cwd: &[u8],
+    who: &Subject,
+) -> VfsResult<()> {
     // Both ends: renaming a sealed file moves it out from under its path, and
     // renaming over one replaces it just as a write would.
     if path_is_sealed_at(old_path, old_cwd, RESOLVE_NOFOLLOW_FINAL, who)
@@ -814,53 +820,23 @@ fn rename_resolved(
     new_parent: &ResolvedPath,
     new_name: &[u8],
 ) -> VfsResult<()> {
-    use crate::vfs::orphan::{DetachPlan, RemovalOutcome, begin_removal, end_removal};
-
     // Renaming *over* an open file is the same hazard as unlinking one: the
     // displaced name was that inode's last, and freeing it hands a live
-    // reader's blocks away. A destination that names nothing, or nothing open,
-    // takes the plain path.
-    let displaced = match new_parent.fs.lookup(new_parent.inode, new_name) {
-        Ok(displaced) => displaced,
-        Err(VfsError::NotFound) => {
-            return old_parent
-                .fs
-                .rename(old_parent.inode, old_name, new_parent.inode, new_name);
-        }
-        Err(e) => return Err(e),
+    // reader's blocks away.
+    let rename = |displaced| {
+        old_parent.fs.rename_over(
+            old_parent.inode,
+            old_name,
+            new_parent.inode,
+            new_name,
+            displaced,
+        )
     };
-
-    if begin_removal(new_parent.fs, displaced) == DetachPlan::FreeNow {
-        let result = detach_unless_linked(new_parent.fs, displaced).and_then(|linked| {
-            old_parent
-                .fs
-                .rename(old_parent.inode, old_name, new_parent.inode, new_name)?;
-            Ok(linked)
-        });
-        let _ = end_removal(new_parent.fs, displaced, RemovalOutcome::Nothing);
-        return result.map(|linked| {
-            if linked {
-                forget_if_freed(new_parent.fs, displaced);
-            }
-        });
+    match new_parent.fs.lookup(new_parent.inode, new_name) {
+        Ok(displaced) => removing(new_parent.fs, displaced, |victim| rename(Some(victim))),
+        Err(VfsError::NotFound) => rename(None).map(|_| ()),
+        Err(e) => Err(e),
     }
-
-    let result =
-        old_parent
-            .fs
-            .rename_detaching(old_parent.inode, old_name, new_parent.inode, new_name);
-    let outcome = match result {
-        Ok(Some(_)) => RemovalOutcome::Deferred,
-        Ok(None) => {
-            forget_if_freed(new_parent.fs, displaced);
-            RemovalOutcome::Nothing
-        }
-        Err(_) => RemovalOutcome::Nothing,
-    };
-    if end_removal(new_parent.fs, displaced, outcome) {
-        crate::vfs::orphan::drain_or_wake(new_parent.fs);
-    }
-    result.map(|_| ())
 }
 
 /// Commits every mount, returning the first error. Takes each mount from the

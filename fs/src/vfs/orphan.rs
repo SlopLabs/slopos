@@ -61,15 +61,34 @@ struct Tracked {
     inode: InodeId,
     /// Open vnodes naming this inode.
     refs: u32,
-    /// A removal naming this inode is in flight between [`begin_removal`] and
-    /// [`end_removal`]. While it is, no free may be queued: the filesystem is
+    /// Removals naming this inode in flight between [`begin_removal`] and
+    /// [`end_removal`]. While one is, no free may be queued: the filesystem is
     /// still mutating the inode, and a concurrent last close that queued one
-    /// would have the deferred free race the removal that decided on it.
-    removing: bool,
+    /// would have the deferred free race the removal that decided on it. A
+    /// count: two names of one file can go at once, and the first removal to
+    /// end must not open the inode to a reader the second then frees it under.
+    removing: u32,
     /// The last name is gone; the filesystem owes a deferred free.
     detached: bool,
     /// Detached with no references left, so the free may run.
     releasable: bool,
+}
+
+impl Tracked {
+    /// No new reference may be taken by name.
+    fn refuses_opens(&self) -> bool {
+        self.detached || self.removing != 0
+    }
+
+    /// Queue the free this entry owes, if nothing stands in its way any more.
+    fn queue_free(&mut self) -> bool {
+        let runnable = self.refs == 0 && self.detached && self.removing == 0 && !self.releasable;
+        if runnable {
+            self.releasable = true;
+            RELEASABLE.fetch_add(1, Ordering::Relaxed);
+        }
+        runnable
+    }
 }
 
 struct OpenInodes {
@@ -108,7 +127,7 @@ impl OpenInodes {
     fn prune(&mut self, fs: &'static dyn FileSystem, inode: InodeId) {
         let bucket = &mut self.buckets[Self::bucket(inode)];
         let idle = bucket.iter().position(|e| {
-            e.inode == inode && same_filesystem(e.fs, fs) && e.refs == 0 && !e.detached
+            e.inode == inode && same_filesystem(e.fs, fs) && e.refs == 0 && !e.refuses_opens()
         });
         if let Some(at) = idle {
             bucket.swap_remove(at);
@@ -169,7 +188,7 @@ pub fn open_ref(fs: &'static dyn FileSystem, inode: InodeId) -> Result<(), OpenR
         // unlink. Refusing is what `open(2)` reports for a name that is gone,
         // and it keeps a reference off a record whose free may already be in
         // flight.
-        if entry.detached {
+        if entry.refuses_opens() {
             return Err(OpenRefError::Detached);
         }
         entry.refs += 1;
@@ -179,7 +198,7 @@ pub fn open_ref(fs: &'static dyn FileSystem, inode: InodeId) -> Result<(), OpenR
         fs,
         inode,
         refs: 1,
-        removing: false,
+        removing: 0,
         detached: false,
         releasable: false,
     });
@@ -213,12 +232,9 @@ pub fn close_ref(fs: &'static dyn FileSystem, inode: InodeId) -> bool {
         return false;
     };
     entry.refs = entry.refs.saturating_sub(1);
-    // `removing` is what keeps this from queueing a free the in-flight removal
-    // has not finished deciding on; `end_removal` re-checks the count and
-    // queues it then.
-    if entry.refs == 0 && entry.detached && !entry.removing && !entry.releasable {
-        entry.releasable = true;
-        RELEASABLE.fetch_add(1, Ordering::Relaxed);
+    // Not while a removal is in flight, which has not finished deciding;
+    // `end_removal` asks again.
+    if entry.queue_free() {
         return true;
     }
     table.prune(fs, inode);
@@ -228,8 +244,8 @@ pub fn close_ref(fs: &'static dyn FileSystem, inode: InodeId) -> bool {
 /// Claim `inode` for an in-flight removal, answering how the removal must
 /// treat it.
 ///
-/// Marks the inode detached *before* the removal runs, which is what closes
-/// the window: [`open_ref`] refuses a detached inode, so the
+/// Marks the inode *before* the removal runs, which is what closes the window:
+/// [`open_ref`] refuses an inode being removed, so the
 /// [`DetachPlan::FreeNow`] answer cannot go stale between this call and the
 /// removal it decides. An inode with no entry gets a placeholder for exactly
 /// that reason — without one, a concurrent open between this call and the
@@ -244,8 +260,12 @@ pub fn close_ref(fs: &'static dyn FileSystem, inode: InodeId) -> bool {
 pub fn begin_removal(fs: &'static dyn FileSystem, inode: InodeId) -> DetachPlan {
     let mut table = TRACKED.lock();
     if let Some(entry) = table.find(fs, inode) {
-        entry.detached = true;
-        entry.removing = true;
+        entry.removing += 1;
+        // A free already queued waits for this removal, whose end queues it
+        // again: run meanwhile, it would give the number away under it.
+        if core::mem::replace(&mut entry.releasable, false) {
+            RELEASABLE.fetch_sub(1, Ordering::Relaxed);
+        }
         return if entry.refs == 0 {
             DetachPlan::FreeNow
         } else {
@@ -256,8 +276,8 @@ pub fn begin_removal(fs: &'static dyn FileSystem, inode: InodeId) -> DetachPlan 
         fs,
         inode,
         refs: 0,
-        removing: true,
-        detached: true,
+        removing: 1,
+        detached: false,
         releasable: false,
     });
     drop(table);
@@ -315,34 +335,23 @@ fn close_removal(fs: &'static dyn FileSystem, inode: InodeId, outcome: RemovalOu
     let Some(entry) = table.find(fs, inode) else {
         return false;
     };
-    entry.removing = false;
-    match outcome {
-        RemovalOutcome::Nothing => {
-            entry.detached = false;
-            table.prune(fs, inode);
-            false
-        }
-        RemovalOutcome::Deferred => {
-            entry.detached = true;
-            // A close that landed inside the removal scope leaves the entry at
-            // zero references with the free still owed, and nothing else comes
-            // back for it — `close_ref` deliberately queued nothing while
-            // `removing` was set. This is where that free is queued.
-            if entry.refs == 0 && !entry.releasable {
-                entry.releasable = true;
-                RELEASABLE.fetch_add(1, Ordering::Relaxed);
-                return true;
-            }
-            false
-        }
+    entry.removing = entry.removing.saturating_sub(1);
+    entry.detached |= outcome == RemovalOutcome::Deferred;
+    // A close that landed inside the removal scope leaves the entry at zero
+    // references with the free still owed, and nothing else comes back for it:
+    // this is where that free is queued.
+    if entry.queue_free() {
+        return true;
     }
+    table.prune(fs, inode);
+    false
 }
 
 fn removing(fs: &'static dyn FileSystem, inode: InodeId) -> bool {
     TRACKED
         .lock()
         .find(fs, inode)
-        .is_some_and(|entry| entry.removing)
+        .is_some_and(|entry| entry.removing != 0)
 }
 
 /// Wait out a removal of `inode`'s last name that a walk raced, so the walk

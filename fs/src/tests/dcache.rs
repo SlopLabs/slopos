@@ -9,9 +9,9 @@ use slopos_testing::TestResult;
 use super::{Ext2ImageSpec, FIX_FILE_BLOCK, build_ext2_image};
 use crate::blockdev::BlockDevice;
 use crate::ext4_vfs::Ext4Mount;
-use crate::vfs::VfsError;
 use crate::vfs::init::{vfs_ext4_pool_claim, vfs_ext4_pool_release};
 use crate::vfs::traits::{FileStat, FileSystem, FileType, InodeId, VfsResult};
+use crate::vfs::{Removed, VfsError, Victim};
 
 const IMAGE_BLOCKS: u32 = 512;
 
@@ -153,7 +153,11 @@ fn unlink_create_body(fs: &'static Ext4Mount) -> Check {
     if stat2(fs, orphan).map(|s| s.nlink) != Ok(1) {
         return Err("a fresh file did not count one link");
     }
-    if FileSystem::detach(fs, root, b"o") != Ok(Some(orphan)) {
+    let held = Victim {
+        inode: orphan,
+        held: true,
+    };
+    if fs.unlink_victim(root, b"o", held) != Ok(Removed::Deferred) {
         return Err("the last name of a file did not detach it");
     }
     absent(fs, root, b"o")?;
@@ -418,7 +422,15 @@ fn rename_over_open_body(fs: &'static Ext4Mount) -> Check {
         return Err("the file to displace read wrong");
     }
 
-    if fs.rename_detaching(dir, b"a", dir, b"b") != Ok(Some(b)) {
+    let held = |inode| Some(Victim { inode, held: true });
+    if fs.rename_over(dir, b"a", dir, b"b", held(a)) != Err(VfsError::Renamed)
+        || fs.rename_over(dir, b"a", dir, b"b", None) != Err(VfsError::Renamed)
+    {
+        return Err("a rename displaced a file its caller had not looked up");
+    }
+    resolves(fs, dir, b"a", a)?;
+    resolves(fs, dir, b"b", b)?;
+    if fs.rename_over(dir, b"a", dir, b"b", held(b)) != Ok(Removed::Deferred) {
         return Err("the rename did not answer the displaced orphan");
     }
     absent(fs, dir, b"a")?;

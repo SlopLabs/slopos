@@ -20,8 +20,8 @@ use crate::ext4::cache::{BlockCache, BlockKind, CACHE_ENTRIES_MIN};
 use crate::ext4::journal::{
     AttachError, Journal, JournalRecovery, JournalRuns, LogExtent, LogVolume, MAX_LOG_SLOTS,
 };
-use crate::ext4::types::BlockNum;
-use crate::ext4::{Ext4Error, Ext4Fs, ReadOnlyReason};
+use crate::ext4::types::{BlockNum, InodeNum};
+use crate::ext4::{Ext4Error, Ext4Fs, LastLink, ReadOnlyReason, Removed};
 
 /// Comfortably above `journal::MIN_LOG_SLOTS`, and small enough to leave the
 /// fixture room to allocate.
@@ -1330,13 +1330,7 @@ fn orphan_body(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
     fs.sync().map_err(|_| "sync")?;
 
     PROBE_FLUSHES.store(0, Ordering::Relaxed);
-    let detached = fs
-        .detach_entry(2, b"orphan.txt")
-        .map_err(|_| "detach")?
-        .ok_or("the last link did not orphan the inode")?;
-    if detached != ino {
-        return Err("a different inode was orphaned");
-    }
+    detach(fs, b"orphan.txt", ino)?;
     // Two barriers bracket the commit block and one follows the head naming the
     // member; a home write mid-operation would add a fourth.
     let barriers = PROBE_FLUSHES.load(Ordering::Relaxed);
@@ -1344,7 +1338,7 @@ fn orphan_body(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
         return Err("the orphan path barriered other than three times, so it published home early");
     }
     // And the list is still usable: the deferred head write landed.
-    fs.release_orphan(detached).map_err(|_| "release")?;
+    fs.release_orphan(ino).map_err(|_| "release")?;
     if fs.resolve_path(b"/orphan.txt").is_ok() {
         return Err("the detached name is still resolvable");
     }
@@ -1382,14 +1376,11 @@ fn orphan_removal_body(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
     attach(fs)?;
     let ino = fs.create_file(2, b"unthread.txt").map_err(|_| "create")?;
     fs.write_file(ino, 0, PAYLOAD).map_err(|_| "write")?;
-    let detached = fs
-        .detach_entry(2, b"unthread.txt")
-        .map_err(|_| "detach")?
-        .ok_or("the last link did not orphan the inode")?;
+    detach(fs, b"unthread.txt", ino)?;
     fs.sync().map_err(|_| "sync")?;
 
     PROBE_FIRST.store(u64::MAX, Ordering::Relaxed);
-    fs.release_orphan(detached).map_err(|_| "release")?;
+    fs.release_orphan(ino).map_err(|_| "release")?;
     if PROBE_FIRST.load(Ordering::Relaxed) != 1024 {
         return Err("the removal logged before it published the head");
     }
@@ -2255,13 +2246,20 @@ pub fn test_ext4_orphan_drain_keeps_a_list_it_could_not_read() -> TestResult {
     }
 }
 
+/// Remove the last name of `ino` as an unlink of an open file does.
+fn detach(fs: &mut Ext4Fs<'_>, name: &[u8], ino: u32) -> Result<(), &'static str> {
+    match fs.remove_victim(2, name, ino, LastLink::Orphan) {
+        Ok(removed) if removed == Removed::Orphaned(InodeNum(ino)) => Ok(()),
+        Ok(_) => Err("the last link did not orphan the inode"),
+        Err(_) => Err("detach"),
+    }
+}
+
 fn unreadable_orphan_body(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
     attach(fs)?;
     let ino = fs.create_file(2, b"o").map_err(|_| "create")?;
     fs.write_file(ino, 0, b"x").map_err(|_| "write")?;
-    if fs.detach_entry(2, b"o").map_err(|_| "detach")?.is_none() {
-        return Err("detaching a fresh file left no orphan");
-    }
+    detach(fs, b"o", ino)?;
     fs.sync().map_err(|_| "sync")?;
     fs.cache_drop_clean_for_test();
 

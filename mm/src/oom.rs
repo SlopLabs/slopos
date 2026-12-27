@@ -192,8 +192,16 @@ pub fn out_of_memory(trigger: OomTrigger) -> OomVerdict {
     if current_task_is_killed() {
         return OomVerdict::Retry;
     }
-    if trigger == OomTrigger::Frames && crate::reclaim_pages(RECLAIM_BEFORE_KILL) != 0 {
-        return OomVerdict::Retry;
+    if trigger == OomTrigger::Frames {
+        if crate::reclaim_pages(RECLAIM_BEFORE_KILL) != 0 {
+            return OomVerdict::Retry;
+        }
+        // A set no process maps any more is reclaimed only once its writeback
+        // is out, and a boot without a writable disk has no thread for that.
+        crate::filemap_hook::filemap_drain();
+        if crate::reclaim_pages(RECLAIM_BEFORE_KILL) != 0 {
+            return OomVerdict::Retry;
+        }
     }
     let Some(ops) = ops() else {
         return OomVerdict::Unresolved;

@@ -19,6 +19,7 @@ use crate::vfs::init::{
     vfs_claim_block_device, vfs_ext4_mount_named, vfs_ext4_pool_claim, vfs_ext4_pool_release,
     vfs_ext4_unmount_named,
 };
+use crate::vfs::orphan;
 use crate::vfs::traits::{FileStat, FileSystem, FileType, InodeId, VfsResult, same_filesystem};
 use crate::vfs::{
     VfsError, mount, mount_at, unmount, vfs_init_builtin_filesystems, vfs_mkdir, vfs_open,
@@ -1101,5 +1102,66 @@ slopos_testing::stest!(
 );
 slopos_testing::stest!(
     name = test_ext4_refuses_blocks_smaller_than_the_device,
+    suite = fs
+);
+/// Two names of one file go at the same time. The first removal to end leaves
+/// the file closed to new opens: the second has decided nobody holds it, and
+/// may be about to free it.
+pub fn test_orphan_two_removals_end_apart() -> TestResult {
+    const INODE: crate::vfs::InodeId = 0x4f52_0001;
+    let fs: &'static dyn crate::vfs::FileSystem = &FIXTURE_FS[0];
+    let before = orphan::tracked_count();
+    let first = orphan::begin_removal(fs, INODE);
+    let second = orphan::begin_removal(fs, INODE);
+    let _ = orphan::end_removal(fs, INODE, orphan::RemovalOutcome::Nothing);
+    let between = orphan::open_ref(fs, INODE);
+    let _ = orphan::end_removal(fs, INODE, orphan::RemovalOutcome::Nothing);
+    let after = orphan::open_ref(fs, INODE);
+    if between.is_ok() {
+        orphan::close_ref(fs, INODE);
+    }
+    if after.is_ok() {
+        orphan::close_ref(fs, INODE);
+    }
+    if first != orphan::DetachPlan::FreeNow || second != orphan::DetachPlan::FreeNow {
+        return slopos_testing::fail!("nobody held it: {:?}, {:?}", first, second);
+    }
+    if between != Err(orphan::OpenRefError::Detached) {
+        return slopos_testing::fail!("opened while a removal was deciding: {:?}", between);
+    }
+    if after.is_err() || orphan::tracked_count() != before {
+        return slopos_testing::fail!("the file stayed closed after both removals ended");
+    }
+    TestResult::Pass
+}
+
+slopos_testing::stest!(name = test_orphan_two_removals_end_apart, suite = fs);
+
+/// A free that is due waits for a removal that looked the name up before the
+/// free was owed: it would give the inode's number away under the removal.
+pub fn test_orphan_a_due_free_waits_for_a_removal() -> TestResult {
+    const INODE: InodeId = 0x4f52_0002;
+    let fs: &'static dyn FileSystem = &FIXTURE_FS[0];
+    if orphan::open_ref(fs, INODE).is_err() {
+        return slopos_testing::fail!("could not open the fixture inode");
+    }
+    let _ = orphan::begin_removal(fs, INODE);
+    let _ = orphan::end_removal(fs, INODE, orphan::RemovalOutcome::Deferred);
+    let due = orphan::close_ref(fs, INODE);
+    let _ = orphan::begin_removal(fs, INODE);
+    let during = orphan::drain_releasable(fs);
+    let due_again = orphan::end_removal(fs, INODE, orphan::RemovalOutcome::Nothing);
+    let after = orphan::drain_releasable(fs);
+    if !due || during != 0 {
+        return slopos_testing::fail!("freed during a removal: {} (due {})", during, due);
+    }
+    if !due_again || after != 1 {
+        return slopos_testing::fail!("the free was lost: {} (due {})", after, due_again);
+    }
+    TestResult::Pass
+}
+
+slopos_testing::stest!(
+    name = test_orphan_a_due_free_waits_for_a_removal,
     suite = fs
 );

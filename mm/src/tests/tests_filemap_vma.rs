@@ -10,10 +10,13 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use slopos_abi::syscall::{MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
 use slopos_ostd::mm::frame::{claim_owned_anon_page, reference_count_at, release_owned_anon_page};
+use slopos_ostd::mm::page_table::fail_next_intermediate_allocs;
+use slopos_ostd::mm::uframe::UFrame;
 use slopos_testing::TestResult;
 use slopos_testing::{assert_test, fail, pass};
 
-use crate::filemap_hook::{FileMapOps, filemap_swap_ops};
+use crate::error::MmError;
+use crate::filemap_hook::{FileMapOps, FilePageError, filemap_swap_ops};
 use crate::page_alloc::alloc_kernel_page;
 use crate::process_vm::{process_vm_get_region, process_vm_mmap_file, process_vm_munmap};
 use crate::tests::test_fixtures::ProcessVmGuard;
@@ -64,22 +67,26 @@ impl FileMapOps for CountingOps {
         DRAINED.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn fault_page(&self, _map: FileMapRef, page_index: u64, _: bool) -> Result<PhysAddr, i32> {
+    fn fault_page(
+        &self,
+        _map: FileMapRef,
+        page_index: u64,
+        _: bool,
+    ) -> Result<UFrame, FilePageError> {
         FAULTED.fetch_add(1, Ordering::Relaxed);
-        match page_index {
-            0 => Ok(PhysAddr::new(FAULT_PAGES[0].load(Ordering::Relaxed))),
-            1 => Ok(PhysAddr::new(FAULT_PAGES[1].load(Ordering::Relaxed))),
-            _ => Err(slopos_abi::Errno::EINVAL.raw()),
-        }
+        held_page(page_index).ok_or(FilePageError::Refused(slopos_abi::Errno::EINVAL))
     }
 
-    fn resident(&self, _map: FileMapRef, first_page: u64, out: &mut [PhysAddr]) {
+    fn resident(&self, _map: FileMapRef, first_page: u64, out: &mut [Option<UFrame>]) {
         for (page, slot) in (first_page..).zip(out.iter_mut()) {
-            *slot = FAULT_PAGES.get(page as usize).map_or(PhysAddr::NULL, |pa| {
-                PhysAddr::new(pa.load(Ordering::Relaxed))
-            });
+            *slot = held_page(page);
         }
     }
+}
+
+fn held_page(page: u64) -> Option<UFrame> {
+    let pa = FAULT_PAGES.get(page as usize)?.load(Ordering::Relaxed);
+    UFrame::alias_user_paddr(PhysAddr::new(pa)).ok()
 }
 
 /// Installs the counting registry and puts the real one back on drop, so a
@@ -328,6 +335,41 @@ fn leaf_property(vm: &ProcessVmGuard, va: u64) -> Option<PageProperty> {
     .flatten()
 }
 
+/// A file fault whose page tables find no frame is out of memory, and leaves
+/// no reference on the page it could not map.
+pub fn test_file_fault_without_a_table_frame_is_a_shortage() -> TestResult {
+    let Some(pages) = claim_pages() else {
+        return fail!("claim the backing pages");
+    };
+    let _swap = OpsSwap::install(pages);
+    let Some(vm) = ProcessVmGuard::new() else {
+        drop_pages(pages);
+        return fail!("create VM");
+    };
+    let va = process_vm_mmap_file(vm.process, 0, LENGTH, PROT_READ, MAP_SHARED, MAP, 0, false);
+    if va == 0 {
+        drop_pages(pages);
+        return fail!("the file mapping was refused");
+    }
+
+    fail_next_intermediate_allocs(1);
+    let starved = vm.handle_file_fault(va, 0x04);
+    fail_next_intermediate_allocs(0);
+    let refs = reference_count_at(pages.0);
+    let served = vm.handle_file_fault(va, 0x04);
+    let _ = process_vm_munmap(vm.process, va, LENGTH);
+    drop_pages(pages);
+
+    assert_test!(
+        starved == Err(MmError::NoMemory),
+        "tables without a frame answered {:?}",
+        starved
+    );
+    assert_test!(refs == 1, "the unmapped page holds {} refs", refs);
+    assert_test!(served.is_ok(), "the next fault failed: {:?}", served);
+    pass!()
+}
+
 /// A `MAP_PRIVATE` read maps the set's page copy-on-write, and the first store
 /// — to that page or to one never read — lands in a page of the mapping's own,
 /// so a store cannot reach the file.
@@ -515,6 +557,10 @@ slopos_testing::stest!(
 );
 slopos_testing::stest!(name = test_file_vma_teardown_releases, suite = filemap_vma);
 slopos_testing::stest!(
+    name = test_file_fault_without_a_table_frame_is_a_shortage,
+    suite = filemap_vma
+);
+slopos_testing::stest!(
     name = test_file_vma_readonly_is_not_armed_and_munmap_drains,
     suite = filemap_vma
 );
@@ -524,5 +570,68 @@ slopos_testing::stest!(
 );
 slopos_testing::stest!(
     name = test_file_fault_maps_the_resident_pages_around_it,
+    suite = filemap_vma
+);
+
+static RACED: [core::sync::atomic::AtomicU64; 2] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+static HELD_AFTER_UNMAP: AtomicU32 = AtomicU32::new(0);
+
+fn unmap_the_raced_file() {
+    let pid = RACED[0].load(Ordering::Relaxed) as u32;
+    if let Some(process) = slopos_ostd::process::ProcessId::resolve(pid) {
+        let _ = process_vm_munmap(process, RACED[1].load(Ordering::Relaxed), LENGTH);
+    }
+    HELD_AFTER_UNMAP.store(
+        RETAINED.load(Ordering::Relaxed) - RELEASED.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+}
+
+/// A sibling thread unmapping the file between a fork's snapshot and the
+/// child's mapping does not let go of the set the child is about to map.
+pub fn test_fork_holds_the_file_across_a_sibling_unmap() -> TestResult {
+    let Some(pages) = claim_pages() else {
+        return fail!("claim the backing pages");
+    };
+    let _swap = OpsSwap::install(pages);
+    let Some(parent) = ProcessVmGuard::new() else {
+        drop_pages(pages);
+        return fail!("create VM");
+    };
+    let va = process_vm_mmap_file(
+        parent.process,
+        0,
+        LENGTH,
+        PROT_READ,
+        MAP_SHARED,
+        MAP,
+        0,
+        false,
+    );
+    RACED[0].store(u64::from(parent.pid()), Ordering::Relaxed);
+    RACED[1].store(va, Ordering::Relaxed);
+    crate::process_vm::set_clone_window_hook(Some((parent.pid(), unmap_the_raced_file)));
+    let child = parent.clone_cow();
+    crate::process_vm::set_clone_window_hook(None);
+    let forked = child.is_some();
+    drop(child);
+    let left = RETAINED.load(Ordering::Relaxed) - RELEASED.load(Ordering::Relaxed);
+    drop_pages(pages);
+
+    assert_test!(va != 0 && forked, "the mapping or the fork was refused");
+    let held = HELD_AFTER_UNMAP.load(Ordering::Relaxed);
+    assert_test!(
+        held == PAGES,
+        "the child's pages are held {} times across the unmap, expected {}",
+        held,
+        PAGES
+    );
+    assert_test!(left == 0, "{} references outlived both processes", left);
+    pass!()
+}
+
+slopos_testing::stest!(
+    name = test_fork_holds_the_file_across_a_sibling_unmap,
     suite = filemap_vma
 );

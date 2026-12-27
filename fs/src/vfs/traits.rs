@@ -282,6 +282,11 @@ pub enum VfsError {
     Busy,
     /// The calling task was aborted while waiting for the filesystem.
     Interrupted,
+    /// The kernel had no memory for it; the device and the file are fine.
+    NoMemory,
+    /// The name no longer names the inode the caller looked up, and nothing was
+    /// changed: the caller looks again.
+    Renamed,
     /// The node is one no file can be opened on, a socket's. `ENXIO`.
     NoDevice,
 }
@@ -311,9 +316,31 @@ impl VfsError {
             Self::BadFileDescriptor => Errno::EBADF,
             Self::Busy => Errno::EBUSY,
             Self::Interrupted => Errno::EINTR,
+            Self::NoMemory => Errno::ENOMEM,
+            Self::Renamed => Errno::EAGAIN,
             Self::NoDevice => Errno::ENXIO,
         }
     }
+}
+
+/// The inode a removal expects behind a name, and what losing its last name
+/// does to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Victim {
+    pub inode: InodeId,
+    /// A descriptor or a mapping holds it: its contents outlive the name.
+    pub held: bool,
+}
+
+/// What a removal made of the inode it took a name from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removed {
+    /// It has another name, or no name was taken.
+    Kept,
+    /// It is gone, and its number may name another file by now.
+    Freed,
+    /// Its last name is gone, and [`FileSystem::release_detached`] is owed.
+    Deferred,
 }
 
 /// A piece of a file that lies whole on its filesystem's device.
@@ -409,25 +436,26 @@ pub trait FileSystem: Send + Sync {
     /// [`Self::rmdir`].
     fn unlink(&self, parent: InodeId, name: &[u8]) -> VfsResult<()>;
 
-    /// Remove a non-directory entry, keeping the inode's contents alive when
-    /// the name removed was its last — POSIX's rule for a file still held by
-    /// an open descriptor.
+    /// [`Self::unlink`] of a name the caller looked up, keeping the inode's
+    /// contents when `victim` is held and the name was its last — POSIX's rule
+    /// for a file still held by an open descriptor.
     ///
-    /// Answers the inode that must later be handed to [`Self::release_detached`],
-    /// or `None` when nothing was deferred (the inode had other links, or the
-    /// filesystem freed it outright).
+    /// Whether the inode is held was decided for the one looked up, so a name
+    /// that names another by now is [`VfsError::Renamed`] with nothing changed,
+    /// checked under the lock that removes it.
     ///
-    /// Defaults to [`Self::unlink`] answering `None`, which is correct for a
-    /// filesystem whose inodes are reference-counted by their own handles —
-    /// ramfs recycles a slot behind a generation, so a descriptor outliving
-    /// its file fails rather than aliasing a stranger's. A filesystem whose
-    /// inode numbers name on-disk records must override this, or an `unlink`
-    /// hands a live descriptor's blocks to the next allocation.
-    fn detach(&self, parent: InodeId, name: &[u8]) -> VfsResult<Option<InodeId>> {
-        self.unlink(parent, name).map(|()| None)
+    /// The default checks before it removes and frees at once, which suits only
+    /// a filesystem whose names cannot be rebound. One whose files can be
+    /// removed must override this, or an `unlink` hands a live descriptor's
+    /// blocks to the next allocation.
+    fn unlink_victim(&self, parent: InodeId, name: &[u8], victim: Victim) -> VfsResult<Removed> {
+        if self.lookup(parent, name)? != victim.inode {
+            return Err(VfsError::Renamed);
+        }
+        self.unlink(parent, name).map(|()| Removed::Freed)
     }
 
-    /// Complete the deferred free [`Self::detach`] promised.
+    /// Complete the free a removal answered [`Removed::Deferred`] for.
     ///
     /// Must be idempotent and must refuse an inode that has regained a link:
     /// the record naming it is in-memory state that a crash loses, so this can
@@ -460,8 +488,8 @@ pub trait FileSystem: Send + Sync {
     /// Only consulted when [`Self::release_detached_blocks`] is `true`, and
     /// then it must be: a filesystem that defers a free with nothing to run it
     /// leaks the record. The default `false` is what makes that a reported
-    /// wiring mistake instead of a silent leak — overriding `detach` alone,
-    /// which the doc above invites, must not be able to produce one.
+    /// wiring mistake instead of a silent leak — overriding `unlink_victim`
+    /// alone, which the doc above invites, must not be able to produce one.
     fn wake_for_detached(&self) -> bool {
         false
     }
@@ -538,20 +566,30 @@ pub trait FileSystem: Send + Sync {
         Err(VfsError::NotSupported)
     }
 
-    /// [`Self::rename`] where the inode the destination name displaced keeps
-    /// its contents when that name was its last link — the same POSIX rule
-    /// [`Self::detach`] implements for `unlink`.
-    ///
-    /// Answers the displaced inode when its free was deferred.
-    fn rename_detaching(
+    /// [`Self::rename`] where the caller looked the destination up, and found
+    /// `displaced` or no name: [`Self::unlink_victim`]'s rules for what the
+    /// name displaces, and its answer.
+    fn rename_over(
         &self,
         old_parent: InodeId,
         old_name: &[u8],
         new_parent: InodeId,
         new_name: &[u8],
-    ) -> VfsResult<Option<InodeId>> {
-        self.rename(old_parent, old_name, new_parent, new_name)
-            .map(|()| None)
+        displaced: Option<Victim>,
+    ) -> VfsResult<Removed> {
+        let found = match self.lookup(new_parent, new_name) {
+            Ok(inode) => Some(inode),
+            Err(VfsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        if found != displaced.map(|victim| victim.inode) {
+            return Err(VfsError::Renamed);
+        }
+        self.rename(old_parent, old_name, new_parent, new_name)?;
+        Ok(match displaced {
+            Some(_) => Removed::Freed,
+            None => Removed::Kept,
+        })
     }
 
     fn readlink(&self, inode: InodeId, buf: &mut [u8]) -> VfsResult<usize> {

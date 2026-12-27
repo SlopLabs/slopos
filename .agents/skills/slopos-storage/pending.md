@@ -31,6 +31,15 @@
   filesystem with a live mapping is `EBUSY`. A lazy one writes the mapping's
   pages and ends its writeback. An idle set holds nothing, and whatever frees
   an inode forgets its set first.
+- **A removal names its victim.** The VFS looks a name up, decides whether the
+  inode is held, and `unlink_victim` / `rename_over` check under the
+  filesystem's lock that the name still names it, or answer `Renamed` with
+  nothing changed and the VFS looks again. Removals of one inode are counted
+  (`vfs/orphan.rs`): it opens again only when the last has ended.
+- **`VfsError::NoMemory` is `ENOMEM`**, no longer `EIO`: a shortage in ext4 is
+  not a failed device.
+- **A writeback cut short by a kill or a shortage stays queued**; only one the
+  filesystem refused drops the pages.
 - **Every change of length goes through `filemap::resize`.** Growing keeps the
   set; shrinking writes back what stays, truncates, then forgets the set. Unlike
   Linux, a mapping made before a shrink keeps its old pages, and its later

@@ -9,10 +9,23 @@
 //! not be decremented correctly.
 
 use slopos_ostd::lock_class;
+use slopos_ostd::mm::uframe::UFrame;
 use slopos_ostd::process::AccountId;
 use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, SpinLock};
 
 use crate::vma_region::FileMapRef;
+
+/// Why a file-backed page could not be handed to a fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilePageError {
+    /// The faulting task was killed while it waited.
+    Interrupted,
+    /// The allocator had no frame: reclaim and the OOM killer can find one.
+    NoMemory,
+    /// Nothing that comes free would change it: past the end, a failed read, a
+    /// share that is full.
+    Refused(slopos_abi::Errno),
+}
 
 /// Implemented by the filesystem's page-set registry.
 ///
@@ -37,10 +50,10 @@ pub trait FileMapOps: Sync {
     fn drain(&self);
 
     /// Populate one page of the set — `page_index` absolute within the file —
-    /// and answer its frame with one extra page reference taken, which the
-    /// caller balances with [`release`](Self::release). `read_around` reads
-    /// the aligned window around the page rather than the pages after it, for
-    /// a mapping whose faults come in no order, as text's do.
+    /// and answer its frame, held, with one extra page reference taken on the
+    /// set, which the caller balances with [`release`](Self::release).
+    /// `read_around` reads the aligned window around the page rather than the
+    /// pages after it, for a mapping whose faults come in no order, as text's do.
     ///
     /// Blocks, so the caller must have dropped the per-process lock.
     fn fault_page(
@@ -48,13 +61,11 @@ pub trait FileMapOps: Sync {
         map: FileMapRef,
         page_index: u64,
         read_around: bool,
-    ) -> Result<slopos_abi::addr::PhysAddr, i32>;
+    ) -> Result<UFrame, FilePageError>;
 
-    /// The frames the set holds for `out.len()` pages from `first_page`, null
-    /// where it holds none. Reads nothing and takes no reference: the caller
-    /// holds one from [`fault_page`](Self::fault_page) on the same set, and
-    /// that is what keeps every frame answered alive until it releases.
-    fn resident(&self, map: FileMapRef, first_page: u64, out: &mut [slopos_abi::addr::PhysAddr]);
+    /// The frames the set holds for `out.len()` pages from `first_page`, each
+    /// held by the answer, `None` where the set has none. Reads nothing.
+    fn resident(&self, map: FileMapRef, first_page: u64, out: &mut [Option<UFrame>]);
 }
 
 static FILEMAP_OPS: SpinLock<Option<&'static dyn FileMapOps>> =
@@ -96,11 +107,11 @@ pub fn filemap_drain() {
     }
 }
 
-/// [`FileMapOps::resident`]; every slot null when no registry is published.
-pub fn filemap_resident(map: FileMapRef, first_page: u64, out: &mut [slopos_abi::addr::PhysAddr]) {
-    match ops() {
-        Some(o) => o.resident(map, first_page, out),
-        None => out.fill(slopos_abi::addr::PhysAddr::NULL),
+/// [`FileMapOps::resident`]; leaves `out` as it is when no registry is
+/// published.
+pub fn filemap_resident(map: FileMapRef, first_page: u64, out: &mut [Option<UFrame>]) {
+    if let Some(o) = ops() {
+        o.resident(map, first_page, out);
     }
 }
 
@@ -110,9 +121,9 @@ pub fn filemap_fault_page(
     map: FileMapRef,
     page_index: u64,
     read_around: bool,
-) -> Result<slopos_abi::addr::PhysAddr, i32> {
+) -> Result<UFrame, FilePageError> {
     match ops() {
         Some(o) => o.fault_page(map, page_index, read_around),
-        None => Err(slopos_abi::Errno::ENODEV.raw()),
+        None => Err(FilePageError::Refused(slopos_abi::Errno::ENODEV)),
     }
 }

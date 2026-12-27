@@ -9,12 +9,12 @@ use crate::ext4::geometry::Ext4Geometry;
 use crate::ext4::journal::AttachError;
 use crate::ext4::ondisk::BlockReserve;
 use crate::ext4::ondisk::{InodeTime, Superblock};
-use crate::ext4::{Ext4Error, Ext4Fs, NewInode, ReadOnlyReason, SyncPass};
+use crate::ext4::{Ext4Error, Ext4Fs, LastLink, NewInode, ReadOnlyReason, SyncPass};
 use crate::ext4_dcache::{Ext4Dcache, InodeAttr, NameKey};
 use crate::verity::{AttestTrust, FsExtent, VerityError, VerityStatus};
 use crate::vfs::{
-    FileRuns, FileStat, FileSystem, FileType, FsStats, InodeId, Owner, Timestamp, VfsError,
-    VfsResult, orphan,
+    FileRuns, FileStat, FileSystem, FileType, FsStats, InodeId, Owner, Removed, Timestamp,
+    VfsError, VfsResult, Victim, orphan,
 };
 use slopos_kernel_services::driver_runtime::current_task_cred;
 use slopos_ostd::KBox;
@@ -829,6 +829,23 @@ impl Ext4VfsBackend for Ext4Mount {
     }
 }
 
+fn last_link_of(victim: Option<Victim>) -> LastLink {
+    match victim {
+        Some(victim) if victim.held => LastLink::Orphan,
+        _ => LastLink::Free,
+    }
+}
+
+impl From<crate::ext4::Removed> for Removed {
+    fn from(removed: crate::ext4::Removed) -> Self {
+        match removed {
+            crate::ext4::Removed::Kept => Self::Kept,
+            crate::ext4::Removed::Freed => Self::Freed,
+            crate::ext4::Removed::Orphaned(_) => Self::Deferred,
+        }
+    }
+}
+
 impl<T: Ext4VfsBackend + Send + Sync> FileSystem for T {
     fn name(&self) -> &'static str {
         "ext4"
@@ -922,9 +939,16 @@ impl<T: Ext4VfsBackend + Send + Sync> FileSystem for T {
         self.with_ext4(|fs| fs.unlink_entry(parent as u32, name))
     }
 
-    fn detach(&self, parent: InodeId, name: &[u8]) -> VfsResult<Option<InodeId>> {
-        self.with_ext4(|fs| fs.detach_entry(parent as u32, name))
-            .map(|o| o.map(|ino| ino as InodeId))
+    fn unlink_victim(&self, parent: InodeId, name: &[u8], victim: Victim) -> VfsResult<Removed> {
+        self.with_ext4(|fs| {
+            fs.remove_victim(
+                parent as u32,
+                name,
+                victim.inode as u32,
+                last_link_of(Some(victim)),
+            )
+        })
+        .map(Removed::from)
     }
 
     fn release_detached(&self, inode: InodeId) -> VfsResult<()> {
@@ -989,23 +1013,25 @@ impl<T: Ext4VfsBackend + Send + Sync> FileSystem for T {
         })
     }
 
-    fn rename_detaching(
+    fn rename_over(
         &self,
         old_parent: InodeId,
         old_name: &[u8],
         new_parent: InodeId,
         new_name: &[u8],
-    ) -> VfsResult<Option<InodeId>> {
+        displaced: Option<Victim>,
+    ) -> VfsResult<Removed> {
         self.with_ext4(|fs| {
-            fs.rename_entry_with(
+            fs.rename_over_victim(
                 old_parent as u32,
                 old_name,
                 new_parent as u32,
                 new_name,
-                crate::ext4::LastLink::Orphan,
+                displaced.map(|victim| victim.inode as u32),
+                last_link_of(displaced),
             )
         })
-        .map(|o| o.map(|ino| ino as InodeId))
+        .map(Removed::from)
     }
 
     fn readlink(&self, inode: InodeId, buf: &mut [u8]) -> VfsResult<usize> {
@@ -1964,12 +1990,12 @@ fn ext4_flusher_entry(token: KernelIoToken<'static>) {
 
         // A file mapping's writeback goes through the filesystem, so it cannot
         // run from the `release` that queued it.
-        crate::filemap::drain_pending();
+        let drained = crate::filemap::drain_pending();
 
         // A whole pass on the stop path too: dirty blocks that never reach the
         // device are lost.
         let stopping = waited == KthreadWait::Stop;
-        let mut failed = false;
+        let mut failed = !drained;
         crate::vfs::init::ext4_pool_for_each_bound(&mut |mount| {
             #[cfg(feature = "tests")]
             if mount.flusher_excluded.load(Ordering::Acquire) {
@@ -2017,7 +2043,8 @@ fn ext4_error_to_vfs(e: Ext4Error) -> VfsError {
         Ext4Error::NotEmpty => VfsError::NotEmpty,
         Ext4Error::IsDirectory => VfsError::IsDirectory,
         Ext4Error::TooManyLinks => VfsError::TooManyLinks,
-        Ext4Error::OutOfMemory => VfsError::IoError,
+        Ext4Error::OutOfMemory => VfsError::NoMemory,
+        Ext4Error::VictimChanged => VfsError::Renamed,
         Ext4Error::Immutable => VfsError::PermissionDenied,
         Ext4Error::InvalidPath => VfsError::InvalidPath,
         Ext4Error::BadChecksum => VfsError::IoError,

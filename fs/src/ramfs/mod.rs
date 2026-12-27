@@ -8,7 +8,8 @@ use slopos_ostd::{KBox, KVec};
 
 use crate::MAX_NAME_LEN;
 use crate::vfs::{
-    FileStat, FileSystem, FileType, FsStats, InodeId, Owner, Timestamp, VfsError, VfsResult,
+    FileStat, FileSystem, FileType, FsStats, InodeId, Owner, Removed, Timestamp, VfsError,
+    VfsResult, Victim,
 };
 use slopos_ostd::sync::LockClassKey;
 use slopos_ostd::sync::SpinLock;
@@ -675,16 +676,17 @@ impl RamFs {
     /// Remove a name, reclaiming the inode's slot now or leaving it for a
     /// later [`FileSystem::release_detached`].
     ///
-    /// Answers the inode whose reclaim was deferred. A deferred slot keeps
-    /// `in_use` and its generation, so a descriptor holding the id still
-    /// resolves — POSIX's unlinked-but-open rule on a filesystem whose inode
-    /// is a slot. `nlink` zero is what says the slot is unreachable by name.
+    /// A deferred slot keeps `in_use` and its generation, so a descriptor
+    /// holding the id still resolves — POSIX's unlinked-but-open rule on a
+    /// filesystem whose inode is a slot. `nlink` zero is what says the slot is
+    /// unreachable by name. `expected` is what the name must name.
     fn remove_name(
         &self,
         parent: InodeId,
         name: &[u8],
         reclaim: Reclaim,
-    ) -> VfsResult<Option<InodeId>> {
+        expected: Option<InodeId>,
+    ) -> VfsResult<Removed> {
         // The removed file's body leaves the lock as one pointer and is
         // dropped out here.
         let mut body: KVec<FileChunk> = KVec::new();
@@ -699,6 +701,9 @@ impl RamFs {
                 }
                 parent_inode.lookup(name)?
             };
+            if expected.is_some_and(|expected| expected != target_id) {
+                return Err(VfsError::Renamed);
+            }
 
             let is_dir = {
                 let target = inner.get_inode(target_id)?;
@@ -718,16 +723,16 @@ impl RamFs {
             // can be holding it.
             if is_dir || reclaim == Reclaim::Now {
                 body = inner.inodes[inode_slot(target_id)].reset();
-                return Ok(None);
+                return Ok(Removed::Freed);
             }
             inner.get_inode_mut(target_id)?.nlink = 0;
-            Ok(Some(target_id))
+            Ok(Removed::Deferred)
         })
     }
 
     /// Move a name over whatever `new_name` held, which `reclaim` says when
-    /// to free, as [`Self::remove_name`]'s does; answers the inode whose free
-    /// was deferred.
+    /// to free, as [`Self::remove_name`]'s does. `expected` is what `new_name`
+    /// must name, for a caller that looked.
     fn rename_with(
         &self,
         old_parent: InodeId,
@@ -735,13 +740,14 @@ impl RamFs {
         new_parent: InodeId,
         new_name: &[u8],
         reclaim: Reclaim,
-    ) -> VfsResult<Option<InodeId>> {
+        expected: Option<Option<InodeId>>,
+    ) -> VfsResult<Removed> {
         // The overwritten file's body leaves the lock as one pointer and is
         // dropped out here.
         let mut displaced_body: KVec<FileChunk> = KVec::new();
         self.with_inner_mut(|inner| {
             if old_parent == new_parent && old_name == new_name {
-                return Ok(None);
+                return Ok(Removed::Kept);
             }
 
             let target_inode = {
@@ -779,7 +785,11 @@ impl RamFs {
                 }
             };
 
-            let mut deferred = None;
+            if expected.is_some_and(|expected| expected != displaced) {
+                return Err(VfsError::Renamed);
+            }
+
+            let mut removed = Removed::Kept;
             if let Some(existing) = displaced {
                 let existing_type = inner.get_inode(existing)?.file_type;
                 match (source_type, existing_type) {
@@ -800,9 +810,10 @@ impl RamFs {
                 // descriptor holds is left for `release_detached`.
                 if existing_type == FileType::Directory || reclaim == Reclaim::Now {
                     displaced_body = inner.inodes[inode_slot(existing)].reset();
+                    removed = Removed::Freed;
                 } else {
                     inner.get_inode_mut(existing)?.nlink = 0;
-                    deferred = Some(existing);
+                    removed = Removed::Deferred;
                 }
             }
 
@@ -833,7 +844,7 @@ impl RamFs {
                 }
             }
 
-            Ok(deferred)
+            Ok(removed)
         })
     }
 
@@ -958,6 +969,15 @@ impl RamFs {
 enum Reclaim {
     Now,
     Deferred,
+}
+
+impl Reclaim {
+    fn of(victim: Option<Victim>) -> Self {
+        match victim {
+            Some(victim) if victim.held => Self::Deferred,
+            _ => Self::Now,
+        }
+    }
 }
 
 impl FileSystem for RamFs {
@@ -1098,14 +1118,15 @@ impl FileSystem for RamFs {
     }
 
     fn unlink(&self, parent: InodeId, name: &[u8]) -> VfsResult<()> {
-        self.remove_name(parent, name, Reclaim::Now).map(|_| ())
+        self.remove_name(parent, name, Reclaim::Now, None)
+            .map(|_| ())
     }
 
-    fn detach(&self, parent: InodeId, name: &[u8]) -> VfsResult<Option<InodeId>> {
-        self.remove_name(parent, name, Reclaim::Deferred)
+    fn unlink_victim(&self, parent: InodeId, name: &[u8], victim: Victim) -> VfsResult<Removed> {
+        self.remove_name(parent, name, Reclaim::of(Some(victim)), Some(victim.inode))
     }
 
-    /// The deferred half of [`Self::detach`]: the slot is reset now that
+    /// The deferred half of [`Self::unlink_victim`]: the slot is reset now that
     /// nothing holds it. Idempotent, and refuses a slot that has been reused
     /// — the generation in the id is what makes that check possible.
     fn release_detached(&self, inode: InodeId) -> VfsResult<()> {
@@ -1220,23 +1241,32 @@ impl FileSystem for RamFs {
         new_parent: InodeId,
         new_name: &[u8],
     ) -> VfsResult<()> {
-        self.rename_with(old_parent, old_name, new_parent, new_name, Reclaim::Now)
-            .map(|_| ())
-    }
-
-    fn rename_detaching(
-        &self,
-        old_parent: InodeId,
-        old_name: &[u8],
-        new_parent: InodeId,
-        new_name: &[u8],
-    ) -> VfsResult<Option<InodeId>> {
         self.rename_with(
             old_parent,
             old_name,
             new_parent,
             new_name,
-            Reclaim::Deferred,
+            Reclaim::Now,
+            None,
+        )
+        .map(|_| ())
+    }
+
+    fn rename_over(
+        &self,
+        old_parent: InodeId,
+        old_name: &[u8],
+        new_parent: InodeId,
+        new_name: &[u8],
+        displaced: Option<Victim>,
+    ) -> VfsResult<Removed> {
+        self.rename_with(
+            old_parent,
+            old_name,
+            new_parent,
+            new_name,
+            Reclaim::of(displaced),
+            Some(displaced.map(|victim| victim.inode)),
         )
     }
 

@@ -79,6 +79,9 @@ pub enum Ext4Error {
     Interrupted,
     /// A structure's `metadata_csum` checksum does not match its contents.
     BadChecksum,
+    /// The name to remove or displace names another inode than the caller
+    /// expected. Nothing was changed.
+    VictimChanged,
 }
 
 impl From<BlockDeviceError> for Ext4Error {
@@ -185,6 +188,16 @@ pub enum LastLink {
     /// descriptor still holds it, and POSIX says its contents survive until
     /// the last close.
     Orphan,
+}
+
+/// What a removal made of the inode it took a name from.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Removed {
+    /// It has another name, or no name was taken.
+    Kept,
+    Freed,
+    /// On the orphan list, and owed a [`Ext4Fs::release_orphan`].
+    Orphaned(InodeNum),
 }
 
 /// A validated rename, carrying only what the mutation stages need — not the
@@ -2304,25 +2317,32 @@ impl<'a> Ext4Fs<'a> {
                 name,
                 RemoveKind::NonDirectory,
                 LastLink::Free,
+                None,
             )
             .map(|_| ())
         })
     }
 
-    /// Remove a name, orphaning the inode rather than freeing it when it was
-    /// the last one. Answers the orphaned inode, which the caller owes a
-    /// [`Self::release_orphan`] once nothing holds it open.
+    /// Remove the name of `victim`, `last_link` saying what happens to the inode
+    /// when it was the last one. [`Ext4Error::VictimChanged`] when it names
+    /// another inode.
     #[inline(never)]
-    pub fn detach_entry(&mut self, parent: u32, name: &[u8]) -> Result<Option<u32>, Ext4Error> {
+    pub fn remove_victim(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        victim: u32,
+        last_link: LastLink,
+    ) -> Result<Removed, Ext4Error> {
         self.check_writable()?;
         self.transaction(|fs| {
             fs.remove_entry(
                 InodeNum(parent),
                 name,
                 RemoveKind::NonDirectory,
-                LastLink::Orphan,
+                last_link,
+                Some(InodeNum(victim)),
             )
-            .map(|o| o.map(|n| n.raw()))
         })
     }
 
@@ -2340,12 +2360,14 @@ impl<'a> Ext4Fs<'a> {
                 name,
                 RemoveKind::Directory,
                 LastLink::Free,
+                None,
             )
             .map(|_| ())
         })
     }
 
-    /// Answers the inode that was orphaned rather than freed, if any.
+    /// `expected` is the inode the name must name, for a caller that decided
+    /// `last_link` for one.
     #[inline(never)]
     fn remove_entry(
         &mut self,
@@ -2353,7 +2375,8 @@ impl<'a> Ext4Fs<'a> {
         name: &[u8],
         kind: RemoveKind,
         last_link: LastLink,
-    ) -> Result<Option<InodeNum>, Ext4Error> {
+        expected: Option<InodeNum>,
+    ) -> Result<Removed, Ext4Error> {
         if name == b"." || name == b".." {
             return Err(Ext4Error::NotEmpty);
         }
@@ -2374,6 +2397,9 @@ impl<'a> Ext4Fs<'a> {
             self.block_size,
             BlockOwner::File(parent_num.raw()),
         )?;
+        if expected.is_some_and(|expected| expected != target_num) {
+            return Err(Ext4Error::VictimChanged);
+        }
         let mut target = self.read_inode_num(target_num)?;
         if target.is_sealed() {
             return Err(Ext4Error::Immutable);
@@ -2420,11 +2446,11 @@ impl<'a> Ext4Fs<'a> {
         // still points at them hands a live file to the next allocation. A
         // directory is exempt — its two links both go with this removal.
         let was_last = is_dir || target.links_count <= 1;
-        let mut orphaned = None;
-        if !was_last {
+        let removed = if !was_last {
             target.links_count -= 1;
             time::stamp(&mut target.ctime);
             self.write_inode_num(target_num, &target)?;
+            Removed::Kept
         } else if last_link == LastLink::Orphan {
             // POSIX: the name is gone but the file is not. `links_count` drops
             // to zero so no other reader treats the inode as reachable, and
@@ -2434,14 +2460,15 @@ impl<'a> Ext4Fs<'a> {
             time::stamp(&mut target.ctime);
             self.write_inode_num(target_num, &target)?;
             self.orphan_push(target_num)?;
-            orphaned = Some(target_num);
+            Removed::Orphaned(target_num)
         } else {
             self.free_detached_inode(target_num, &mut target, is_dir)?;
-        }
+            Removed::Freed
+        };
 
         self.lost_entry(parent_num, is_dir)?;
         self.superblock_dirty = true;
-        Ok(orphaned)
+        Ok(removed)
     }
 
     /// Restamp a directory that lost an entry, and the link a subdirectory's
@@ -2740,24 +2767,6 @@ impl<'a> Ext4Fs<'a> {
         new_parent: u32,
         new_name: &[u8],
     ) -> Result<(), Ext4Error> {
-        self.rename_entry_with(old_parent, old_name, new_parent, new_name, LastLink::Free)
-            .map(|_| ())
-    }
-
-    /// `rename` where `displaced` chooses what happens to an inode the
-    /// destination name was the last link of. Answers that inode when it was
-    /// orphaned rather than freed.
-    ///
-    /// A rename over an open file is the `unlink` hazard: POSIX keeps the
-    /// displaced inode's contents until its last descriptor closes.
-    pub fn rename_entry_with(
-        &mut self,
-        old_parent: u32,
-        old_name: &[u8],
-        new_parent: u32,
-        new_name: &[u8],
-        displaced: LastLink,
-    ) -> Result<Option<u32>, Ext4Error> {
         self.check_writable()?;
         self.transaction(|fs| {
             fs.rename_within(
@@ -2765,9 +2774,35 @@ impl<'a> Ext4Fs<'a> {
                 old_name,
                 InodeNum(new_parent),
                 new_name,
-                displaced,
+                LastLink::Free,
+                None,
             )
-            .map(|o| o.map(|n| n.raw()))
+            .map(|_| ())
+        })
+    }
+
+    /// `rename` where the destination must name `displaced`, or nothing for
+    /// `None`, and `last_link` says what happens to that inode when the name was
+    /// its last: a rename over an open file is the `unlink` hazard.
+    pub fn rename_over_victim(
+        &mut self,
+        old_parent: u32,
+        old_name: &[u8],
+        new_parent: u32,
+        new_name: &[u8],
+        displaced: Option<u32>,
+        last_link: LastLink,
+    ) -> Result<Removed, Ext4Error> {
+        self.check_writable()?;
+        self.transaction(|fs| {
+            fs.rename_within(
+                InodeNum(old_parent),
+                old_name,
+                InodeNum(new_parent),
+                new_name,
+                last_link,
+                Some(displaced.map(InodeNum)),
+            )
         })
     }
 
@@ -2781,7 +2816,8 @@ impl<'a> Ext4Fs<'a> {
         new_parent: InodeNum,
         new_name: &[u8],
         displaced_policy: LastLink,
-    ) -> Result<Option<InodeNum>, Ext4Error> {
+        expected: Option<Option<InodeNum>>,
+    ) -> Result<Removed, Ext4Error> {
         if new_name.is_empty() || new_name.len() > 255 {
             return Err(Ext4Error::NameTooLong);
         }
@@ -2791,14 +2827,15 @@ impl<'a> Ext4Fs<'a> {
             }
         }
         if old_parent == new_parent && old_name == new_name {
-            return Ok(None);
+            return Ok(Removed::Kept);
         }
 
-        let Some(plan) = self.rename_plan(old_parent, old_name, new_parent, new_name)? else {
-            return Ok(None);
+        let Some(plan) = self.rename_plan(old_parent, old_name, new_parent, new_name, expected)?
+        else {
+            return Ok(Removed::Kept);
         };
 
-        let mut orphaned = None;
+        let mut removed = Removed::Kept;
         if let Some(kind) = plan.displaced {
             // POSIX: a directory may only be renamed over an *empty* one, and
             // that check lives in `remove_entry`. A directory is never
@@ -2807,7 +2844,7 @@ impl<'a> Ext4Fs<'a> {
                 RemoveKind::Directory => LastLink::Free,
                 RemoveKind::NonDirectory => displaced_policy,
             };
-            orphaned = self.remove_entry(new_parent, new_name, kind, policy)?;
+            removed = self.remove_entry(new_parent, new_name, kind, policy, None)?;
         }
 
         self.rename_link_new(new_parent, new_name, &plan)?;
@@ -2822,11 +2859,12 @@ impl<'a> Ext4Fs<'a> {
         self.write_inode_num(plan.source, &moved)?;
         self.superblock_dirty = true;
 
-        Ok(orphaned)
+        Ok(removed)
     }
 
     /// Validate a rename and describe what it will do. `Ok(None)` means the
     /// rename is a no-op because both names already denote one inode.
+    /// `expected` is what the destination must name, for a caller that looked.
     #[inline(never)]
     fn rename_plan(
         &mut self,
@@ -2834,6 +2872,7 @@ impl<'a> Ext4Fs<'a> {
         old_name: &[u8],
         new_parent: InodeNum,
         new_name: &[u8],
+        expected: Option<Option<InodeNum>>,
     ) -> Result<Option<RenamePlan>, Ext4Error> {
         let source = self
             .lookup_in_dir(old_parent, old_name)?
@@ -2855,6 +2894,9 @@ impl<'a> Ext4Fs<'a> {
         }
 
         let existing = self.lookup_in_dir(new_parent, new_name)?;
+        if expected.is_some_and(|expected| expected != existing) {
+            return Err(Ext4Error::VictimChanged);
+        }
 
         let mut displaced = None;
         if let Some(existing) = existing {

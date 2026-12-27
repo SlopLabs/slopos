@@ -68,11 +68,12 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use slopos_abi::Errno;
 use slopos_abi::addr::PhysAddr;
 use slopos_abi::quota::PinnedBytesAxis;
-use slopos_mm::filemap_hook::FileMapOps;
+use slopos_mm::filemap_hook::{FileMapOps, FilePageError};
 use slopos_mm::hhdm::PhysAddrHhdm;
 use slopos_mm::page_alloc::{alloc_kernel_page_unscrubbed, get_page_allocator_stats};
 use slopos_mm::vma_region::FileMapRef;
 use slopos_ostd::mm::frame::{claim_owned_anon_page, release_owned_anon_page};
+use slopos_ostd::mm::uframe::UFrame;
 use slopos_ostd::process::AccountId;
 use slopos_ostd::process::quota::{ChargeSlot, try_charge};
 use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, Mutex, SpinLock, WaitAbort, WaitQueue};
@@ -207,7 +208,18 @@ impl From<FileMapError> for VfsError {
         match e {
             FileMapError::Interrupted => VfsError::Interrupted,
             FileMapError::WriteRefused => VfsError::PermissionDenied,
+            FileMapError::NoMemory => VfsError::NoMemory,
             _ => VfsError::IoError,
+        }
+    }
+}
+
+impl From<VfsError> for FileMapError {
+    fn from(e: VfsError) -> Self {
+        match e {
+            VfsError::Interrupted => FileMapError::Interrupted,
+            VfsError::NoMemory => FileMapError::NoMemory,
+            _ => FileMapError::Io,
         }
     }
 }
@@ -586,7 +598,7 @@ pub fn reserve_range(
     // every later mapping.
     drain_pending();
     let io = io_lock(inode)?;
-    if writable && sealed_under(&io, fs, inode).map_err(|_| FileMapError::Io)? {
+    if writable && sealed_under(&io, fs, inode)? {
         return Err(FileMapError::WriteRefused);
     }
     // Taken before the slot, whose lock it must not nest in, and given back
@@ -857,9 +869,10 @@ fn revive(entry: &mut PageSet) {
 /// has already reserved its extent. `read_around` reads the aligned window of
 /// [`READAHEAD_PAGES`] around it rather than the pages after it.
 ///
-/// Blocks. Answers the frame with one page reference taken, which the caller
-/// gives back with `release(map, 1)`. A page another CPU populated first is
-/// answered rather than copied, and the loser's frame goes back.
+/// Blocks. Answers the frame, held, with one page reference taken on the set,
+/// which the caller gives back with `release(map, 1)`. A page another CPU
+/// populated first is answered rather than copied, and the loser's frame goes
+/// back.
 ///
 /// [`FileMapError::Stale`] means the handle no longer names a live set, whose
 /// blocks may already belong to another file.
@@ -867,7 +880,7 @@ pub fn fault_page_in_set(
     map: FileMapRef,
     page_index: u64,
     read_around: bool,
-) -> Result<PhysAddr, FileMapError> {
+) -> Result<UFrame, FileMapError> {
     match read_into_set(map, page_index, read_around) {
         // A released set keeps its frames and its charge until its writeback
         // runs, and until then no eviction can take them; run it rather than
@@ -884,26 +897,22 @@ fn read_into_set(
     map: FileMapRef,
     page_index: u64,
     read_around: bool,
-) -> Result<PhysAddr, FileMapError> {
+) -> Result<UFrame, FileMapError> {
     // A populated page needs no read, so it is answered without queueing
     // behind whichever fault or writeback holds the file's I/O stripe. Queued
     // writeback is the flusher's: a fault that drained it would wait there
     // for another process's teardown.
     let inode = match probe_fault(map, page_index, read_around)? {
-        FaultProbe::Present(pa) => return Ok(pa),
+        FaultProbe::Present(frame) => return Ok(frame),
         FaultProbe::Missing(missing) => missing.inode,
     };
     let _io = io_lock(inode)?;
     let missing = match probe_fault(map, page_index, read_around)? {
-        FaultProbe::Present(pa) => return Ok(pa),
+        FaultProbe::Present(frame) => return Ok(frame),
         FaultProbe::Missing(missing) => missing,
     };
 
-    let size = missing
-        .fs
-        .stat(missing.inode)
-        .map_err(|_| FileMapError::Io)?
-        .size;
+    let size = missing.fs.stat(missing.inode)?.size;
     if page_index.saturating_mul(PAGE_SIZE) >= size {
         return Err(FileMapError::PastEof);
     }
@@ -923,7 +932,7 @@ fn fill_window(
     page_index: u64,
     missing: &Missing,
     wide: usize,
-) -> Result<PhysAddr, FileMapError> {
+) -> Result<UFrame, FileMapError> {
     // Readahead is best effort: frames the allocator cannot find cost it and
     // nothing else. A write to the file cannot land between the read and the
     // install: the caller holds the inode's I/O stripe across both, and so
@@ -956,7 +965,7 @@ fn publish_read(
     first: u64,
     page_index: u64,
     mut pages: FilledPages<'_>,
-) -> Result<PhysAddr, FileMapError> {
+) -> Result<UFrame, FileMapError> {
     let at = (page_index - first) as usize;
     let fault = pages.take(at).ok_or(FileMapError::NoMemory)?;
     let answer = install_page(map, page_index, fault)?;
@@ -1028,9 +1037,7 @@ impl FillWindow {
         for (view, frame) in views.iter_mut().zip(self.frames[..len].iter_mut()) {
             *view = frame_bytes(frame).ok_or(FileMapError::Io)?;
         }
-        let filled = fs
-            .read_pages(inode, offset, &mut views[..len])
-            .map_err(|_| FileMapError::Io)?;
+        let filled = fs.read_pages(inode, offset, &mut views[..len])?;
         Ok(filled.min(len * PAGE_SIZE_USIZE))
     }
 
@@ -1113,25 +1120,29 @@ fn frame_bytes(frame: &mut PhysAddr) -> Option<&mut [u8]> {
     ))
 }
 
-/// The frames the set holds for `out.len()` pages from `first_page`, null
-/// where it holds none. Reads nothing: the caller holds a reference on the
-/// set from [`fault_page_in_set`], which keeps every frame answered alive
-/// until it releases.
-pub fn resident_in_set(map: FileMapRef, first_page: u64, out: &mut [PhysAddr]) {
+/// The frames the set holds for `out.len()` pages from `first_page`, each held
+/// by the answer, `None` where the set has none. Reads nothing.
+pub fn resident_in_set(map: FileMapRef, first_page: u64, out: &mut [Option<UFrame>]) {
     let mut sets = FILEMAP.lock();
     let entry = resolve(sets.as_mut_slice(), map);
     for (page, slot) in (first_page..).zip(out.iter_mut()) {
         *slot = entry
             .as_ref()
             .and_then(|e| e.frame_at(page))
-            .unwrap_or(PhysAddr::NULL);
+            .and_then(|pa| hold_frame(pa).ok());
     }
+}
+
+/// Take a reference on a frame a set holds. Under [`FILEMAP`], so the set's own
+/// cannot go first.
+fn hold_frame(pa: PhysAddr) -> Result<UFrame, FileMapError> {
+    UFrame::alias_user_paddr(pa).map_err(|_| FileMapError::Io)
 }
 
 /// What the set already holds for the faulting page.
 enum FaultProbe {
-    /// Populated; the reference is already taken.
-    Present(PhysAddr),
+    /// Populated; the reference on the set is already taken.
+    Present(UFrame),
     Missing(Missing),
 }
 
@@ -1156,9 +1167,10 @@ fn probe_fault(
         return Err(FileMapError::Stale);
     }
     if let Some(pa) = entry.frame_at(page_index) {
+        let frame = hold_frame(pa)?;
         take_refs(entry, 1);
         revive(entry);
-        return Ok(FaultProbe::Present(pa));
+        return Ok(FaultProbe::Present(frame));
     }
     if entry.forgotten {
         return Err(FileMapError::Stale);
@@ -1191,14 +1203,14 @@ fn probe_fault(
 
 /// What [`install_page`] decided about the frame it was handed.
 enum Install {
-    Took(PhysAddr),
+    Took(UFrame),
     /// Another CPU populated the page first; its frame is the answer.
-    Lost(PhysAddr),
+    Lost(UFrame),
     Refused(FileMapError),
 }
 
 /// Publish one frame into the set, charging it to the set's owner.
-fn install_page(map: FileMapRef, page_index: u64, pa: PhysAddr) -> Result<PhysAddr, FileMapError> {
+fn install_page(map: FileMapRef, page_index: u64, pa: PhysAddr) -> Result<UFrame, FileMapError> {
     let ceiling = max_mapped_pages();
     let verdict = {
         let mut sets = FILEMAP.lock();
@@ -1222,21 +1234,28 @@ fn install_page(map: FileMapRef, page_index: u64, pa: PhysAddr) -> Result<PhysAd
                 }
                 let entry = &mut sets[map.slot as usize];
                 let taken = entry.pages[idx];
+                let answer = hold_frame(if taken.is_null() { pa } else { taken });
                 if !taken.is_null() {
-                    take_refs(entry, 1);
-                    Install::Lost(taken)
+                    match answer {
+                        Ok(frame) => {
+                            take_refs(entry, 1);
+                            Install::Lost(frame)
+                        }
+                        Err(e) => Install::Refused(e),
+                    }
                 } else if held >= ceiling {
                     Install::Refused(FileMapError::TooManyPages)
                 } else {
-                    match try_charge::<PinnedBytesAxis>(owner, 1) {
-                        Err(_) => Install::Refused(FileMapError::TooManyPages),
-                        Ok(reservation) => {
+                    match (answer, try_charge::<PinnedBytesAxis>(owner, 1)) {
+                        (Err(e), _) => Install::Refused(e),
+                        (_, Err(_)) => Install::Refused(FileMapError::TooManyPages),
+                        (Ok(frame), Ok(reservation)) => {
                             entry.charge.grow(reservation);
                             entry.pages[idx] = pa;
                             entry.populated = entry.populated.saturating_add(1);
                             POPULATED_PAGES.fetch_add(1, Ordering::Relaxed);
                             take_refs(entry, 1);
-                            Install::Took(pa)
+                            Install::Took(frame)
                         }
                     }
                 }
@@ -1244,7 +1263,7 @@ fn install_page(map: FileMapRef, page_index: u64, pa: PhysAddr) -> Result<PhysAd
         }
     };
     match verdict {
-        Install::Took(pa) => Ok(pa),
+        Install::Took(frame) => Ok(frame),
         Install::Lost(winner) => {
             release_owned_anon_page(pa);
             Ok(winner)
@@ -1739,7 +1758,9 @@ fn next_queued() -> Option<SetName> {
     SetName::of(sets.as_slice(), slot)
 }
 
-/// Write a job's pages out, then complete a queued release.
+/// Write a job's pages out, then complete a queued release. One cut short, by a
+/// kill of whoever wrote or for want of memory, is queued again: the filesystem
+/// refused nothing, and the pages are the only copy of what was stored.
 fn write_back(job: &WriteJob) -> Result<(), FileMapError> {
     let result = if job.dirtyable {
         write_pages(&job.set, u64::MAX)
@@ -1747,9 +1768,24 @@ fn write_back(job: &WriteJob) -> Result<(), FileMapError> {
         Ok(())
     };
     if job.release {
-        finish_release(job, result.is_ok());
+        match result {
+            Err(FileMapError::Interrupted | FileMapError::NoMemory) => requeue_release(job),
+            _ => finish_release(job, result.is_ok()),
+        }
     }
     result
+}
+
+fn requeue_release(job: &WriteJob) {
+    let mut sets = FILEMAP.lock();
+    let entry = &mut sets[job.set.slot];
+    if !job.set.names(entry) || entry.refs != 0 || entry.forgotten || entry.pending_release {
+        return;
+    }
+    if !core::mem::replace(&mut entry.pending_flush, false) {
+        PENDING.fetch_add(1, Ordering::Relaxed);
+    }
+    entry.pending_release = true;
 }
 
 /// Pages one writeback request carries: a run this long goes to the file as
@@ -1767,7 +1803,7 @@ static SPARE_STAGING: Mutex<[u8; PAGE_SIZE_USIZE]> = Mutex::new(
 /// the last page of a mapping may extend past EOF, and writing all of it would
 /// grow the file by whatever the zero-fill put there.
 fn write_pages(set: &SetName, end: u64) -> Result<(), FileMapError> {
-    let size = set.fs.stat(set.inode).map_err(|_| FileMapError::Io)?.size;
+    let size = set.fs.stat(set.inode)?.size;
     let end = size.min(end);
     for pages in [WRITEBACK_BATCH_PAGES, 1] {
         if let Ok(mut staging) = KVec::<u8>::zeroed(pages * PAGE_SIZE_USIZE) {
@@ -1808,7 +1844,7 @@ fn write_runs(set: &SetName, end: u64, staging: &mut [u8]) -> Result<(), FileMap
             {
                 Ok(0) => return Err(FileMapError::Io),
                 Ok(n) => done += n,
-                Err(_) => return Err(FileMapError::Io),
+                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -1862,21 +1898,22 @@ fn finish_release(job: &WriteJob, written: bool) {
     }
 }
 
-/// Complete every queued writeback and frame free.
+/// Complete every queued writeback and frame free; `false` when one was cut
+/// short and is still queued.
 ///
 /// Blocks and reaches the filesystem, so the caller must be able to sleep and
 /// hold no filesystem lock.
-pub fn drain_pending() {
+pub fn drain_pending() -> bool {
     while PENDING.load(Ordering::Acquire) != 0 {
         let Some(set) = next_queued() else {
             break;
         };
         if !run_job(set) {
-            return;
+            return false;
         }
     }
     if JOBS_TAKEN.load(Ordering::Acquire) == 0 {
-        return;
+        return true;
     }
     match JOBS_DONE.wait_event(|| JOBS_TAKEN.load(Ordering::Acquire) == 0) {
         Ok(()) => {}
@@ -1885,6 +1922,7 @@ pub fn drain_pending() {
         // No task to park means no other task holds a job either.
         Err(WaitAbort::NoRuntime | WaitAbort::Interrupted | WaitAbort::Timeout) => {}
     }
+    true
 }
 
 /// Write back every set, queued or live, and complete the queued frees — the
@@ -1901,11 +1939,11 @@ pub fn flush_all() {
     }
 }
 
-/// Write one set back under its file's stripe; `false`, with nothing taken off
-/// the queue, if the wait for the stripe was interrupted.
+/// Write one set back under its file's stripe; `false`, with the set still
+/// queued, if the wait for the stripe or the write itself was cut short.
 ///
-/// The bytes are lost either way on a failure; re-queueing would spin against
-/// a filesystem that is refusing writes.
+/// The bytes are lost when the filesystem refuses them; re-queueing would spin
+/// against one that refuses every write.
 fn run_job(set: SetName) -> bool {
     let Ok(_io) = io_lock(set.inode) else {
         return false;
@@ -1914,6 +1952,7 @@ fn run_job(set: SetName) -> bool {
         && let Err(e) = write_back(&job)
     {
         klog_info!("filemap: writeback of inode {} failed: {:?}", set.inode, e);
+        return !matches!(e, FileMapError::Interrupted | FileMapError::NoMemory);
     }
     true
 }
@@ -2033,11 +2072,15 @@ impl FileMapOps for FileMapHook {
         map: FileMapRef,
         page_index: u64,
         read_around: bool,
-    ) -> Result<PhysAddr, i32> {
-        fault_page_in_set(map, page_index, read_around).map_err(|e| e.to_errno().raw())
+    ) -> Result<UFrame, FilePageError> {
+        fault_page_in_set(map, page_index, read_around).map_err(|e| match e {
+            FileMapError::Interrupted => FilePageError::Interrupted,
+            FileMapError::NoMemory => FilePageError::NoMemory,
+            e => FilePageError::Refused(e.to_errno()),
+        })
     }
 
-    fn resident(&self, map: FileMapRef, first_page: u64, out: &mut [PhysAddr]) {
+    fn resident(&self, map: FileMapRef, first_page: u64, out: &mut [Option<UFrame>]) {
         resident_in_set(map, first_page, out);
     }
 }

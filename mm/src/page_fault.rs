@@ -1,4 +1,4 @@
-use slopos_abi::addr::{PhysAddr, VirtAddr};
+use slopos_abi::addr::VirtAddr;
 use slopos_abi::task::TaskFaultReason;
 use slopos_ostd::handle::HandleError;
 use slopos_ostd::mm::KArc;
@@ -8,6 +8,7 @@ use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, WaitAbort, WaitQueue};
 use slopos_ostd::{klog_info, klog_warn, lock_class};
 
 use crate::error::MmError;
+use crate::filemap_hook::FilePageError;
 use crate::oom::{OomTrigger, OomVerdict};
 use crate::paging_defs::PAGE_SIZE_4KB;
 use crate::process_vm::ProcessVm;
@@ -302,25 +303,22 @@ pub fn complete_file_fault(
 
     let cached = match filemap_hook::filemap_fault_page(plan.map, plan.page_index, plan.read_around)
     {
-        Ok(phys) => phys,
-        Err(errno) if errno == slopos_abi::Errno::EINTR.raw() => {
-            return FaultOutcome::Interrupted;
-        }
-        Err(errno) => {
+        Ok(frame) => frame,
+        Err(FilePageError::Interrupted) => return FaultOutcome::Interrupted,
+        Err(FilePageError::NoMemory) => return FaultOutcome::OutOfMemory(OomTrigger::Frames),
+        Err(FilePageError::Refused(errno)) => {
             klog_info!(
                 "PF: file page {} for task {} at cr2=0x{:x} refused: errno {}",
                 plan.page_index,
                 task_id,
                 fault_addr,
-                errno
+                errno.raw()
             );
             return FaultOutcome::Fatal(TaskFaultReason::UserPage);
         }
     };
 
-    // Covered by the reference the read took: the set keeps its frames while
-    // anyone holds one.
-    let mut around = [PhysAddr::NULL; demand::FAULT_AROUND_PAGES];
+    let mut around = [const { None }; demand::FAULT_AROUND_PAGES];
     let first = demand::fault_around_first(plan.page_index);
     filemap_hook::filemap_resident(plan.map, first, &mut around);
 
@@ -329,12 +327,12 @@ pub fn complete_file_fault(
         fault_addr,
         |vs, map, (start, end), region| {
             demand::install_file_page(vs, map, start, plan, cached, &region)?;
-            demand::map_resident_around(vs, start, end, plan, first, &around, &region);
+            demand::map_resident_around(vs, start, end, plan, first, &mut around, &region);
             Ok(())
         },
     );
 
-    // Balances the reference the read took to hold the pages across the install.
+    // Balances the reference the read took to hold the set across the install.
     filemap_hook::filemap_release(plan.map, 1);
 
     match installed {

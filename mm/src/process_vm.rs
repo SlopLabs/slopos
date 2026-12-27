@@ -12,7 +12,7 @@ use slopos_ostd::mm::uframe::{AnyUFrameMeta, UFrame};
 use slopos_ostd::mm::vm_space::{MapError, VmSpace};
 use slopos_ostd::panic::AbortOnUnwind;
 use slopos_ostd::process::quota::Reservation;
-use slopos_ostd::process::{Process, ProcessId, Program};
+use slopos_ostd::process::{AccountId, Process, ProcessId, Program};
 
 use slopos_abi::addr::{PhysAddr, VirtAddr};
 use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, SpinLock};
@@ -2951,7 +2951,64 @@ type ClonePageChunks = KVec<KVec<ClonePageSnapshot>>;
 
 /// Captured parent-VMA + snapshot tuple, owned so the clone body never holds
 /// the parent lock across a stack-allocated snapshot.
-type CloneVmaEntry = (u64, u64, VmaRegion, ClonePageChunks);
+type CloneVmaEntry = (u64, u64, VmaRegion, ClonePageChunks, ForkedBacking);
+
+/// The references a child's mapping needs on the file or memfd behind it, taken
+/// under the parent's per-process lock: once that goes, a sibling thread's
+/// `munmap` can let go of the last one. Given back on drop, unless the child's
+/// region took them over.
+struct ForkedBacking {
+    file: Option<FileMapRef>,
+    memfd: Option<crate::memfd::MemfdHandle>,
+    pages: u32,
+}
+
+impl ForkedBacking {
+    const NONE: Self = Self {
+        file: None,
+        memfd: None,
+        pages: 0,
+    };
+
+    /// `None` for a file whose set is gone.
+    fn take(region: &VmaRegion, pages: u32, holder: AccountId) -> Option<Self> {
+        let mut taken = Self {
+            pages,
+            ..Self::NONE
+        };
+        if let Some(memfd) = region.memfd_handle() {
+            crate::memfd::memfd_inc_mapcount_by(memfd, pages);
+            taken.memfd = Some(memfd);
+        }
+        if let Some(map) = region.filemap_ref() {
+            // `is_shared()` and not just the write bit: arming writeback for a
+            // `MAP_PRIVATE` mapping rewrites a file nothing modified.
+            let writable = region.is_shared() && region.protection.write;
+            if !crate::filemap_hook::filemap_retain(map, pages, writable, holder) {
+                return None;
+            }
+            taken.file = Some(map);
+        }
+        Some(taken)
+    }
+
+    /// The child's region answers for them from here on.
+    fn hand_over(mut self) {
+        self.file = None;
+        self.memfd = None;
+    }
+}
+
+impl Drop for ForkedBacking {
+    fn drop(&mut self) {
+        if let Some(memfd) = self.memfd.take() {
+            crate::memfd::memfd_dec_mapcount_by(memfd, self.pages);
+        }
+        if let Some(map) = self.file.take() {
+            crate::filemap_hook::filemap_release(map, self.pages);
+        }
+    }
+}
 
 fn push_clone_snapshot(chunks: &mut ClonePageChunks, entry: ClonePageSnapshot) -> Result<(), ()> {
     if chunks
@@ -2975,6 +3032,7 @@ fn push_clone_snapshot(chunks: &mut ClonePageChunks, entry: ClonePageSnapshot) -
 fn clone_cow_snapshot_parent(
     parent_slot: usize,
     parent_id: u32,
+    holder: AccountId,
 ) -> Option<(
     u64,
     u64,
@@ -2995,7 +3053,7 @@ fn clone_cow_snapshot_parent(
 
     let mut cow_backed = 0u32;
     let mut marked = 0u32;
-    let vmas = snapshot_parent_vmas(&mut guard, &mut cow_backed, &mut marked);
+    let vmas = snapshot_parent_vmas(&mut guard, holder, &mut cow_backed, &mut marked);
     // Before the lock goes: a CPU running a sibling thread still caches the
     // writable translations the walk narrowed, and once a fault elsewhere
     // copies a page, that sibling's writes land only in the frame the child
@@ -3031,6 +3089,7 @@ fn clone_cow_snapshot_parent(
 /// into `marked` every page it marks.
 fn snapshot_parent_vmas(
     inner: &mut ProcessVm,
+    holder: AccountId,
     cow_backed: &mut u32,
     marked: &mut u32,
 ) -> Option<KVec<CloneVmaEntry>> {
@@ -3047,10 +3106,17 @@ fn snapshot_parent_vmas(
         // producer in the child is forbidden. Neither the snapshot here nor the
         // child-side walk touches one.
         if region.is_ring() {
-            vmas.push((vma_start, vma_end, region.clone(), KVec::new()))
-                .ok()?;
+            vmas.push((
+                vma_start,
+                vma_end,
+                region.clone(),
+                KVec::new(),
+                ForkedBacking::NONE,
+            ))
+            .ok()?;
             continue;
         }
+        let backing = ForkedBacking::take(region, vma_page_count(vma_start, vma_end), holder)?;
         let mut snapshot: ClonePageChunks = KVec::new();
         let is_shared = region.is_shared();
         let forked = region.commit == Commit::Forked;
@@ -3089,7 +3155,7 @@ fn snapshot_parent_vmas(
                 return None;
             }
         }
-        vmas.push((vma_start, vma_end, region.clone(), snapshot))
+        vmas.push((vma_start, vma_end, region.clone(), snapshot, backing))
             .ok()?;
     }
     Some(vmas)
@@ -3198,7 +3264,7 @@ fn clone_cow_populate_child(
     parent_vmas: KVec<CloneVmaEntry>,
 ) -> Result<u32, u32> {
     let mut cow_pages = 0u32;
-    for (vma_start, vma_end, parent_region, snapshot) in parent_vmas {
+    for (vma_start, vma_end, parent_region, snapshot, backing) in parent_vmas {
         if parent_region.is_ring() {
             continue;
         }
@@ -3214,19 +3280,7 @@ fn clone_cow_populate_child(
             report_clone_page_ceiling(vma_start, vma_end);
             return Err(cow_pages);
         }
-        if let Some(memfd_handle) = parent_region.memfd_handle() {
-            crate::memfd::memfd_inc_mapcount_by(memfd_handle, vma_page_count(vma_start, vma_end));
-        }
-        if let Some(map) = parent_region.filemap_ref() {
-            // `is_shared()` and not just the write bit: arming writeback for a
-            // `MAP_PRIVATE` mapping rewrites a file nothing modified.
-            crate::filemap_hook::filemap_retain(
-                map,
-                vma_page_count(vma_start, vma_end),
-                parent_region.is_shared() && parent_region.protection.write,
-                child.vma_map.account(),
-            );
-        }
+        backing.hand_over();
 
         // The child slot lock held by the caller is the sole owner of the
         // `KArc`, so `as_mut` succeeds.
@@ -3298,7 +3352,7 @@ pub fn process_vm_clone_cow_for(parent: ProcessId, child: KArc<Process>) -> Opti
         parent_flags,
         parent_program,
         parent_vmas,
-    ) = match clone_cow_snapshot_parent(parent_slot, parent.id()) {
+    ) = match clone_cow_snapshot_parent(parent_slot, parent.id(), child.account()) {
         Some(t) => t,
         None => return None,
     };

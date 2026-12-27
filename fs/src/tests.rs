@@ -27,7 +27,8 @@ use slopos_testing::TestResult;
 use crate::blockdev::{BlockDevice, BlockDeviceError, MemoryBlockDevice};
 use crate::cpio::{CpioError, for_each_cpio_entry};
 use crate::ext4::cache::{BlockCache, CACHE_ENTRIES_MIN};
-use crate::ext4::{Ext4Error, Ext4Fs};
+use crate::ext4::types::InodeNum;
+use crate::ext4::{Ext4Error, Ext4Fs, LastLink, Removed};
 use crate::vfs::{
     FileType, vfs_init_builtin_filesystems, vfs_is_initialized, vfs_mkdir, vfs_open, vfs_rename,
     vfs_rmdir, vfs_set_mode, vfs_stat, vfs_unlink,
@@ -5138,8 +5139,10 @@ fn orphan_roundtrip_inner(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
     let free_blocks = fs.superblock().free_blocks_count;
     let free_inodes = fs.superblock().free_inodes_count;
 
-    let orphaned = fs.detach_entry(2, b"o.txt").map_err(|_| "detach")?;
-    if orphaned != Some(ino) {
+    let removed = fs
+        .remove_victim(2, b"o.txt", ino, LastLink::Orphan)
+        .map_err(|_| "detach")?;
+    if removed != Removed::Orphaned(InodeNum(ino)) {
         return Err("detach did not report the orphaned inode");
     }
     if fs.resolve_path(b"/o.txt").is_ok() {
@@ -5210,7 +5213,10 @@ fn orphan_drain_inner(fs: &mut Ext4Fs<'_>) -> Result<(), &'static str> {
     for name in [b"a1".as_slice(), b"a2".as_slice(), b"a3".as_slice()] {
         let ino = fs.create_file(2, name).map_err(|_| "create")?;
         fs.write_file(ino, 0, b"x").map_err(|_| "write")?;
-        if fs.detach_entry(2, name).map_err(|_| "detach")?.is_none() {
+        let removed = fs
+            .remove_victim(2, name, ino, LastLink::Orphan)
+            .map_err(|_| "detach")?;
+        if removed != Removed::Orphaned(InodeNum(ino)) {
             return Err("detach of a fresh file reported no orphan");
         }
     }

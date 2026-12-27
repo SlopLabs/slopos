@@ -8,9 +8,11 @@
 //! answers "is it on the device", which a re-read through the mount's own
 //! cache cannot.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use slopos_mm::filemap_hook::FilePageError;
 use slopos_mm::vma_region::FileMapRef;
+use slopos_ostd::mm::uframe::UFrame;
 use slopos_ostd::process::AccountId;
 use slopos_ostd::sync::{LOCK_LEVEL_RESOURCE, Mutex};
 use slopos_ostd::{KBox, KVec, lock_class};
@@ -292,10 +294,10 @@ fn map_page(
 /// changes, and only its writeback carries it to the filesystem.
 #[inline(never)]
 fn store(map: FileMapRef, page: u64, within: usize, bytes: &[u8]) -> bool {
-    let mut frame = [slopos_abi::addr::PhysAddr::NULL; 1];
+    let mut frame = [const { None }; 1];
     filemap::resident_in_set(map, page, &mut frame);
-    slopos_mm::hhdm::PhysAddrHhdm::try_to_virt(frame[0])
-        .is_some_and(|virt| slopos_ostd::mm::hhdm_bytes::write_bytes(virt, within, bytes))
+    let [frame] = frame;
+    frame.is_some_and(|frame: UFrame| frame.write_bytes(within, bytes).is_ok())
 }
 
 /// Read straight from the filesystem, bypassing the page set.
@@ -443,17 +445,17 @@ fn read_around_body(inode: InodeId) -> TestResult {
             Err(e) => return slopos_testing::fail!("reserve_range refused: {:?}", e),
         };
     let faulted = filemap::fault_page_in_set(map, 5, true);
-    let mut held = [slopos_abi::addr::PhysAddr::NULL; AROUND_PAGES];
+    let mut held: [Option<UFrame>; AROUND_PAGES] = [const { None }; AROUND_PAGES];
     filemap::resident_in_set(map, 0, &mut held);
     let served = read_path(inode, 0, pages * PAGE);
     filemap::release(map, pages as u32 + 1);
     if let Err(e) = faulted {
         return slopos_testing::fail!("the fault failed: {:?}", e);
     }
-    if let Some(page) = (0..32).find(|&p| held[p].is_null()) {
+    if let Some(page) = (0..32).find(|&p| held[p].is_none()) {
         return slopos_testing::fail!("page {} of the fault's window was not read", page);
     }
-    if let Some(page) = (32..pages).find(|&p| !held[p].is_null()) {
+    if let Some(page) = (32..pages).find(|&p| !held[p].is_none()) {
         return slopos_testing::fail!("page {} past the fault's window was read", page);
     }
     match served {
@@ -1718,18 +1720,19 @@ fn parked_fault_body(inode: InodeId) -> TestResult {
 
     // The in-flight fault reaches the parked set.
     let late = match filemap::fault_page_in_set(map, 0, false) {
-        Ok(pa) => pa,
+        Ok(frame) => frame.paddr(),
         Err(e) => return slopos_testing::fail!("the late fault was refused: {:?}", e),
     };
     filemap::drop_idle_sets();
-    let mut held = [slopos_abi::addr::PhysAddr::NULL; 1];
+    let mut held: [Option<UFrame>; 1] = [None];
     filemap::resident_in_set(map, 0, &mut held);
     filemap::release(map, 1);
     filemap::drain_pending();
-    if held[0] != late {
+    let kept = held[0].as_ref().map(UFrame::paddr);
+    if kept != Some(late) {
         return slopos_testing::fail!(
-            "eviction took the page a fault held: set has {:#x}, fault mapped {:#x}",
-            held[0].as_u64(),
+            "eviction took the page a fault held: set has {:?}, fault mapped {:#x}",
+            kept,
             late.as_u64()
         );
     }
@@ -1752,6 +1755,9 @@ const SHORT_FS_PAGES: usize = 3;
 
 /// The page [`ShortFs`] cannot read, as a bad sector under it.
 static SHORT_FS_BAD_PAGE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// While set, [`ShortFs`] has no memory to read with.
+static SHORT_FS_STARVED: AtomicBool = AtomicBool::new(false);
 
 impl FileSystem for ShortFs {
     fn name(&self) -> &'static str {
@@ -1776,6 +1782,9 @@ impl FileSystem for ShortFs {
     }
 
     fn read_pages(&self, inode: InodeId, offset: u64, pages: &mut [&mut [u8]]) -> VfsResult<usize> {
+        if SHORT_FS_STARVED.load(Ordering::Relaxed) {
+            return Err(VfsError::NoMemory);
+        }
         let first = offset / PAGE as u64;
         if (first..first + pages.len() as u64).contains(&SHORT_FS_BAD_PAGE.load(Ordering::Relaxed))
         {
@@ -1785,6 +1794,9 @@ impl FileSystem for ShortFs {
     }
 
     fn write(&self, inode: InodeId, offset: u64, buf: &[u8]) -> VfsResult<usize> {
+        if SHORT_FS_STARVED.load(Ordering::Relaxed) {
+            return Err(VfsError::NoMemory);
+        }
         TEST_FS.write(inode, offset, buf)
     }
 
@@ -1855,6 +1867,90 @@ pub fn test_filemap_fault_survives_an_unreadable_neighbour() -> TestResult {
 
 slopos_testing::stest!(
     name = test_filemap_fault_survives_an_unreadable_neighbour,
+    suite = fs
+);
+
+/// A read the filesystem had no memory for is a shortage to the fault, which
+/// asks for memory, where a failed device ends the process.
+pub fn test_filemap_fault_tells_a_shortage_from_a_failed_read() -> TestResult {
+    if !ensure_mount() {
+        return slopos_testing::fail!("could not build the fixture image");
+    }
+    let inode = match seed_file(b"starved", PAGE, 31) {
+        Ok(i) => i,
+        Err(why) => return slopos_testing::fail!("could not seed the fixture file: {}", why),
+    };
+    let reserved = filemap::reserve_range(&SHORT_FS, inode, 0, 1, false, AccountId::NONE);
+    let verdict = match reserved {
+        Ok(map) => {
+            let ops = filemap::filemap_ops();
+            SHORT_FS_STARVED.store(true, Ordering::Relaxed);
+            let starved = ops.fault_page(map, 0, false).map(|_| ());
+            SHORT_FS_STARVED.store(false, Ordering::Relaxed);
+            SHORT_FS_BAD_PAGE.store(0, Ordering::Relaxed);
+            let failed = ops.fault_page(map, 0, false).map(|_| ());
+            SHORT_FS_BAD_PAGE.store(u64::MAX, Ordering::Relaxed);
+            let took = u32::from(starved.is_ok()) + u32::from(failed.is_ok());
+            filemap::release(map, 1 + took);
+            filemap::drain_pending();
+            match (starved, failed) {
+                (
+                    Err(FilePageError::NoMemory),
+                    Err(FilePageError::Refused(slopos_abi::Errno::EIO)),
+                ) => TestResult::Pass,
+                other => slopos_testing::fail!("shortage and failed read answered {:?}", other),
+            }
+        }
+        Err(e) => slopos_testing::fail!("reserve_range refused: {:?}", e),
+    };
+    filemap::forget_inode(&SHORT_FS, inode);
+    drop_file(b"starved");
+    verdict
+}
+
+slopos_testing::stest!(
+    name = test_filemap_fault_tells_a_shortage_from_a_failed_read,
+    suite = fs
+);
+
+/// A writeback cut short for want of memory loses nothing: the set stays
+/// queued with what its mapping stored, and the next drain writes it.
+pub fn test_filemap_writeback_cut_short_is_tried_again() -> TestResult {
+    const STORED: &[u8] = b"stored-before-the-shortage";
+    if !ensure_mount() {
+        return slopos_testing::fail!("could not build the fixture image");
+    }
+    filemap::drain_pending();
+    let inode = match seed_file(b"cutshort", PAGE, 37) {
+        Ok(i) => i,
+        Err(why) => return slopos_testing::fail!("could not seed the fixture file: {}", why),
+    };
+    let outcome = match filemap::reserve_range(&SHORT_FS, inode, 0, 1, true, AccountId::NONE) {
+        Ok(map) => {
+            let faulted = filemap::fault_page_in_set(map, 0, false).is_ok();
+            let stored = store(map, 0, 0, STORED);
+            SHORT_FS_STARVED.store(true, Ordering::Relaxed);
+            filemap::release(map, 1 + u32::from(faulted));
+            let starved = filemap::drain_pending();
+            SHORT_FS_STARVED.store(false, Ordering::Relaxed);
+            Ok((stored, starved, filemap::drain_pending()))
+        }
+        Err(e) => Err(e),
+    };
+    let on_disk = fs_read(inode, 0, STORED.len());
+    filemap::forget_inode(&SHORT_FS, inode);
+    drop_file(b"cutshort");
+    if outcome != Ok((true, false, true)) {
+        return slopos_testing::fail!("stored, drained short, drained: {:?}", outcome);
+    }
+    match on_disk {
+        Some(got) if got.as_slice() == STORED => TestResult::Pass,
+        _ => slopos_testing::fail!("the shortage lost what the mapping had stored"),
+    }
+}
+
+slopos_testing::stest!(
+    name = test_filemap_writeback_cut_short_is_tried_again,
     suite = fs
 );
 
@@ -1933,7 +2029,7 @@ fn dirty_fill_attempt(
     )
     .map_err(|e| slopos_testing::fail!("reserve_range refused: {:?}", e))?;
     let faulted = filemap::fault_page_in_set(map, 0, false);
-    let mut held = [slopos_abi::addr::PhysAddr::NULL; SHORT_FS_PAGES];
+    let mut held: [Option<UFrame>; SHORT_FS_PAGES] = [const { None }; SHORT_FS_PAGES];
     filemap::resident_in_set(map, 0, &mut held);
     let served = filemap::read_through(&SHORT_FS, inode, 0, seen);
     filemap::release(map, SHORT_FS_PAGES as u32 + u32::from(faulted.is_ok()));
@@ -1943,7 +2039,7 @@ fn dirty_fill_attempt(
     if let Err(e) = faulted {
         return Err(slopos_testing::fail!("faulting page 0 failed: {:?}", e));
     }
-    if held.iter().any(|pa| pa.is_null()) {
+    if held.iter().any(Option::is_none) {
         return Err(slopos_testing::fail!(
             "the fault did not read the promised pages ahead"
         ));
@@ -1965,7 +2061,10 @@ fn dirty_fill_attempt(
     }
     // Only a stale frame under the zeroed pages makes the checks above mean
     // anything.
-    Ok(held[1..].iter().any(|pa| dirtied.contains(pa)))
+    Ok(held[1..]
+        .iter()
+        .flatten()
+        .any(|frame| dirtied.contains(&frame.paddr())))
 }
 
 /// Take frames, fill them with [`STALE_BYTE`], and free them, most recent

@@ -97,8 +97,7 @@ the free step does not change.
 ### Rules
 
 1. **Whoever uses a set's page holds a reference on its frame**, taken under
-   `FILEMAP`: a fault, a neighbour it maps. Today they carry bare addresses, which
-   is safe only while no set in use loses a page.
+   `FILEMAP`: a fault, a neighbour it maps. So it is today.
 2. **Quiet ends with every lookup, and so does the page's place in its batch.**
    A page found, mapped, trimmed and quiet again waits for the epoch of its new
    batch. The old one, already answered, says nothing about the second mapping.
@@ -196,25 +195,8 @@ weighing promises.
 
 ## Phases
 
-Each lands alone and leaves the tree better. Sizes as in the roadmap.
-
-### 1. Keep track of every page (L)
-
-No reclaim yet. Every row is a hole or a death today, and reclaim would make
-each routine.
-
-| What | Change |
-|---|---|
-| Leaves | Rule 1, for a fault and the neighbours it maps |
-| Unlink, rename over | The filesystem is told what the caller expects to remove, an inode or nothing, and checks that and the last link under the lock that removes it. If it is another, nothing has changed, the set neither, and the caller starts again. A `fork` takes a set's hold on its inode when it copies the parent's map, not later |
-| A thread for released sets | Written back, holds given up. Today that is ext4's flusher, or whoever unmounts, reaps or syncs next, since a boot without a writable ext4 has no flusher. An unmount fails if a write does |
-| Errors | A frame shortage stays one from ext4 and from the page tables to the fault, where it reaches reclaim and the killer. A full share does not: killing somebody would not empty it. It stays an error of that process |
-| Futex | `futex_wait` and `futex_requeue` read their word under a bucket's lock, where an absent page is `EFAULT`: drop the lock, bring it in, look again, a bounded number of times. Audit every other `FileIo::Refuse` |
-| Epochs | A frame freed while an epoch closes leaves the quarantine early (`KNOWN_ISSUES.md`), and a request made while one closes is lost |
-
-What stays different from Linux, as today: after a truncate that shrinks, an
-old mapping does not see the file's new bytes in pages it already has, and its
-stores reach nobody.
+Each lands alone and leaves the tree better. Sizes as in the roadmap. Phase 1,
+keeping track of every page, has landed.
 
 ### 2. Take pages back, under today's ceiling (L)
 
@@ -230,7 +212,12 @@ clean, and it tries the protocol while the rest of memory is untouched.
   killer's tests, as arithmetic on plain values with the time passed in.
 - **`reclaimd`**, a `KernelIo` thread, started at boot or the boot fails. The
   table of such threads holds eight and may already be full on a laptop, so it
-  grows, by phase 1's thread too.
+  grows. It also writes back and lets go of the sets whose last mapping went:
+  today that is ext4's flusher, or whoever unmounts, reaps, syncs or runs out of
+  memory next, since a boot without a writable ext4 has no flusher.
+- **Copies that may not wait** (`FileIo::Refuse`): each caller is looked at. One
+  that holds a lock and finds a page gone lets the lock go, brings the page in
+  and looks again, as `futex_wait` does.
 - **Two ceilings, one for each kind.** The pages of `dirtyable` sets, which
   nobody can take back yet, are counted apart: an eighth of memory for one
   owner and a quarter for all, refused beyond as today. So a full clean
@@ -345,7 +332,6 @@ on a memory device); together they stay under one second.
 
 | Check | Where | What it catches |
 |---|---|---|
-| Each row of phase 1, as a test that fails before its change, stopped at a hook between the two steps that race | the suite | That bug |
 | `reclaim-core`: ages, stamps, the killer's tests, with the clock passed in | `just test-host` | A healthy build killed: a linker's first read beside new `rustc`s, libraries read back once for three seconds in each window. A stall not seen: on a slow disk, from memory alone, or one stuck task beside seven busy ones |
 | A model of one page and one file: fault, trim, free, write, truncate, unlink, waiter, stripe, writer, killer. Every state reachable with two tasks and one `reclaimd`, states merged | `just test-host` | A stale read, a lost write, a frame freed twice, a wait nobody ends |
 | Rules 1 to 5, one kernel test each, epochs closed by hook | the suite | The same in the code: a fault holding a page that is freed; both ways a store outlives its writable mapping; a fork's copy |

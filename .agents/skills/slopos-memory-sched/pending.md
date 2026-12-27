@@ -34,3 +34,15 @@
   handled that way yet"), `status/known-limitations` ("A program's divide
   error stops the machine") and `architecture/resource-accounting` (the
   "Disk blocks" row and the paragraph under it).
+- **An epoch closes under the buddy lock**, in the hold that rotates the
+  quarantine, so no free lands between the two. `request_advance` names the
+  epoch it wants closed; a close does not swallow a request for the next.
+- **A fault holds the frame it maps** (`UFrame` from `FileMapOps::fault_page`
+  and `resident`), not the set's word for it.
+- **A file fault that finds no frame is out of memory**, like any other: it
+  reaches reclaim and the killer, whether the file read, the page tables or the
+  page itself went short. A full share still ends the process.
+- **`fork` takes the child's references on files and memfds under the parent's
+  lock** (`ForkedBacking`), and gives them back if the fork fails.
+- **A futex word under a bucket's lock may be absent**: the lock is dropped, the
+  page brought in, and the word read again.
