@@ -3,8 +3,9 @@ pub(crate) mod crash;
 
 pub use block::{
     BlockIoctlReply, BlockNodeKind, devfs_block_contents_changed, devfs_block_ioctl,
-    devfs_register_block_device, devfs_register_block_node, devfs_resolve_block_source,
-    devfs_set_block_partitioned, devfs_standalone_block_device, devfs_unregister_block_node,
+    devfs_name_root, devfs_register_block_device, devfs_register_block_node,
+    devfs_resolve_block_source, devfs_set_block_partitioned, devfs_standalone_block_device,
+    devfs_unregister_block_node,
 };
 #[cfg(feature = "tests")]
 pub(crate) use block::{block_read_entitled, block_write_entitled, devfs_disks_with_identity};
@@ -193,8 +194,8 @@ fn walk_pts(cookie: u64, callback: Emit<'_>) -> u64 {
     next
 }
 
-/// The fixed entries at cookies 1 to 9, `crash` at 10 while a crash store is
-/// registered, then the block nodes by inode.
+/// The fixed entries at cookies 1 to 9, `crash` and `root` after them where
+/// this boot has them, then the block nodes by inode.
 fn walk_root(cookie: u64, callback: Emit<'_>) -> u64 {
     let fixed = [
         (&b"."[..], ROOT_INODE, FileType::Directory),
@@ -210,7 +211,12 @@ fn walk_root(cookie: u64, callback: Emit<'_>) -> u64 {
         (&b"pts"[..], PTS_INODE, FileType::Directory),
         (&b"disk"[..], block::DISK_DIR, FileType::Directory),
     ])
-    .chain(crash::registered().map(|_| (&b"crash"[..], crash::CRASH_DIR, FileType::Directory)));
+    .chain(crash::registered().map(|_| (&b"crash"[..], crash::CRASH_DIR, FileType::Directory)))
+    .chain(block::root_is_named().then_some((
+        block::ROOT_LINK_NAME,
+        block::ROOT_LINK,
+        FileType::Symlink,
+    )));
     match walk_fixed(fixed, cookie, callback) {
         (next, true) => block::walk_nodes(next, callback),
         (next, false) => next,
@@ -283,6 +289,9 @@ impl FileSystem for DevFs {
         }
         if name == b"crash" && crash::registered().is_some() {
             return Ok(crash::CRASH_DIR);
+        }
+        if name == block::ROOT_LINK_NAME && block::root_is_named() {
+            return Ok(block::ROOT_LINK);
         }
 
         for dev in &DEVICES {

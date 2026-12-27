@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use slopos_abi::fs::UserStatfs;
-use slopos_chrome_core::disk::{BESIDE, DiskState};
+use slopos_chrome_core::disk::{BESIDE, DiskState, NOTE};
 
 const EVERY: Duration = Duration::from_secs(5);
 
@@ -22,7 +22,11 @@ impl DiskWatch {
             .spawn(move || {
                 loop {
                     if let Some(root) = statfs("/") {
-                        let state = DiskState::of(&root, statfs(BESIDE).as_ref());
+                        let state = DiskState::of(
+                            &root,
+                            statfs(BESIDE).as_ref(),
+                            std::path::Path::new(NOTE).exists(),
+                        );
                         told.store(state as u8, Ordering::Relaxed);
                     }
                     std::thread::sleep(EVERY);

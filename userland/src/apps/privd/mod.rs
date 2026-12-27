@@ -1008,10 +1008,14 @@ fn ask_about(
     }
 }
 
+/// The desktop itself, which a person knows by no program's name.
+const DESKTOP: &str = "/bin/compositor";
+
 /// A package's program is named as its package, with neither a name nor
 /// an icon its own entries could borrow from another app.
 fn named(program: &Attested) -> (Option<String>, Option<String>) {
     match program {
+        Attested::Base(path) if path == DESKTOP => (Some("SlopOS".to_owned()), None),
         Attested::Base(path) => match app_entry::of_base(path).filter(|e| valid_app(&e.name)) {
             Some(entry) => {
                 let icon = entry

@@ -43,7 +43,6 @@ Daily use loses a day's work to any of these.
 
 | Work | Size | Why |
 |------|------|-----|
-| A damaged root repairs itself at startup | M | The disk is marked, and only `e2fsck` from the installer's rescue shell clears it. What `e2fsck -p` holds safe is mended before the root is mounted, what it does not is asked about |
 | A missing input is a skip, not `ok` | S | `ci-suite` has no toolchain image and its rungs report `ok` with a reason, so self-hosting broke for six weeks unseen |
 | A gate for what SlopOS's own tools lack | S | A script the guest's build runs may name only programs and options the base or the toolchain has. Seconds, and it would have caught `sort -z` and `od` |
 | One recipe for the long checks, run by hand | S | `test-selfhost`, `test-install`, `test-installer`, a release kernel's boot: on the owner's machine, before a milestone ends and after a change to the toolchain, slibc or the build |

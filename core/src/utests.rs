@@ -6,7 +6,7 @@
 //! image and base. A test of an unprivileged gate runs as the session does:
 //! `caps = none, uid = 1000`.
 
-use slopos_abi::caps::{DISPLAY_SEAT, INPUT_SEAT, MOUNT, NET_ADMIN};
+use slopos_abi::caps::{DISPLAY_SEAT, INPUT_SEAT, MOUNT, NET_ADMIN, RAW_BLOCK};
 
 crate::utest!(
     name = utest_heap_allocator,
@@ -169,6 +169,11 @@ crate::utest!(name = utest_peer, bin = "/bin/peer_test");
 crate::utest!(name = utest_privd, bin = "/bin/privd_test");
 crate::utest!(name = utest_accounts, bin = "/bin/accounts_test");
 crate::utest!(name = utest_priv, bin = "/bin/priv_test");
+crate::utest!(
+    name = utest_diskrepair,
+    bin = "/bin/diskrepair_test",
+    caps = RAW_BLOCK | MOUNT
+);
 crate::utest!(name = utest_package, bin = "/bin/package_test");
 crate::utest!(
     name = utest_package_action,

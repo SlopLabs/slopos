@@ -4,6 +4,7 @@ pub mod compositor;
 pub mod coreutils;
 pub mod cpufreq;
 pub mod curl;
+pub mod diskrepair;
 pub mod endtask;
 pub mod halt;
 pub mod init;

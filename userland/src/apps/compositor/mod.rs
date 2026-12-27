@@ -42,7 +42,9 @@ use slopos_abi::net::{
 use slopos_abi::syscall::{POLLERR, POLLHUP, POLLIN};
 use slopos_chrome_core::clock::WallTime;
 use slopos_chrome_core::crash::LastCrash;
-use slopos_chrome_core::disk::DiskState;
+use slopos_chrome_core::disk::{DiskState, Repair};
+
+use crate::apps::diskrepair;
 use slopos_chrome_core::menu::{Choice, Ending};
 use slopos_chrome_core::netstate::{
     IfaceKind, IfaceRow, NetIndicatorState, NetPanelModel, indicator_state_for,
@@ -87,6 +89,8 @@ struct WindowManager {
     /// Endings the person went ahead with that did not happen.
     undone: std::sync::mpsc::Receiver<Ending>,
     undone_tx: std::sync::mpsc::Sender<Ending>,
+    unrepaired: std::sync::mpsc::Receiver<Repair>,
+    unrepaired_tx: std::sync::mpsc::Sender<Repair>,
     consent: consent::Consent,
     gate: gate::Gate,
     /// Another session is in front: nothing is drawn until init says this
@@ -150,6 +154,7 @@ impl WindowManager {
         let disk_watch = (!gate.greeter()).then(disk_watch::DiskWatch::start);
         let crash = (!gate.greeter()).then(crash_news::unread).flatten();
         let (undone_tx, undone) = std::sync::mpsc::channel();
+        let (unrepaired_tx, unrepaired) = std::sync::mpsc::channel();
         let prefs = desktop_prefs::DesktopPrefs::load(gate.greeter());
         let mut gate = gate;
         gate.set_hours(prefs.hours);
@@ -172,6 +177,8 @@ impl WindowManager {
             asking: confirm::Asking::new(),
             undone,
             undone_tx,
+            unrepaired,
+            unrepaired_tx,
             consent,
             gate,
             behind: false,
@@ -888,6 +895,12 @@ impl WindowManager {
             }
             None => {}
         }
+        if wm.popover.take_repair() {
+            repair_disk(wm.unrepaired_tx.clone());
+        }
+        if let Ok(repair) = wm.unrepaired.try_recv() {
+            wm.popover.set_repair(repair);
+        }
         if let Some(ending) = wm.asking.take_answer() {
             carry_out(ending, wm.undone_tx.clone());
         }
@@ -972,7 +985,7 @@ impl WindowManager {
             .disk_watch
             .as_ref()
             .map_or(DiskState::Fine, |watch| watch.state());
-        if disk != wm.disk {
+        if disk != wm.disk && !wm.popover.repairing() {
             wm.disk = disk;
             wm.disk_warning_due = disk != DiskState::Fine;
             wm.menu_bar.set_disk_trouble(disk != DiskState::Fine);
@@ -1369,6 +1382,34 @@ fn carry_out(ending: Ending, undone: std::sync::mpsc::Sender<Ending>) {
     if let Err(why) = spawned {
         log!("{}: {why}", ending.verb());
         let _ = report.send(ending);
+    }
+}
+
+/// Ask for the disk's repair on a thread of its own. It ends in a restart, so
+/// `undone` hears only of one that did not come: one that never ran is offered
+/// again.
+fn repair_disk(undone: std::sync::mpsc::Sender<Repair>) {
+    let report = undone.clone();
+    let spawned = std::thread::Builder::new()
+        .name("compositor-repair".into())
+        .spawn(move || {
+            let left = match crate::privd::run_quietly(diskrepair::ACTION, &["repair"], b"") {
+                Ok(0) => return,
+                Ok(diskrepair::IN_USE) => Repair::InUse,
+                Ok(code) => {
+                    log!("the disk's repair exited {code}");
+                    Repair::Failed
+                }
+                Err(not) => {
+                    log!("the disk's repair: {not}");
+                    Repair::Offered
+                }
+            };
+            let _ = undone.send(left);
+        });
+    if let Err(why) = spawned {
+        log!("the disk's repair: {why}");
+        let _ = report.send(Repair::Offered);
     }
 }
 

@@ -478,6 +478,19 @@ action org.slopos.install
   verb     "Install"
   destructive
 
+action org.slopos.disk.repair
+  program  /bin/diskrepair
+  args     repair
+  caps     RawBlock Mount Power
+  uid      0
+  exclusive
+  allow    root
+  allow    admin confirm
+  describe "repair this computer's disk and restart"
+  detail   "Files that are too damaged to repair can be lost. Anything that isn't saved will be lost."
+  verb     "Restart"
+  destructive
+
 action org.slopos.rescue
   program  /bin/shell
   args     --rescue

@@ -7,7 +7,7 @@ use slopos_abi::InputEvent;
 use slopos_appkit::Pending;
 use slopos_appkit::traits::Role;
 use slopos_chrome_core::clock::WallTime;
-use slopos_chrome_core::disk::DiskState;
+use slopos_chrome_core::disk::{DiskState, Repair};
 use slopos_chrome_core::key::Key;
 use slopos_chrome_core::menu::{Choice, Menu, Picked};
 use slopos_chrome_core::netstate::NetPanelModel;
@@ -43,7 +43,7 @@ enum Shows {
     System(Menu),
     Network(NetPanelModel, Option<bool>),
     Clock(Option<i64>),
-    Disk(DiskState),
+    Disk(DiskState, Repair),
 }
 
 pub struct Popover {
@@ -68,6 +68,8 @@ pub struct Popover {
     /// The person may move the networking switch unasked, so it is shown.
     switch_offered: bool,
     disk: DiskState,
+    repair: Repair,
+    repair_wanted: bool,
     /// What the switch was last asked for, while the kernel has yet to agree.
     pending: Pending<(), bool>,
     pending_since: Option<Instant>,
@@ -90,6 +92,8 @@ impl Popover {
             pressed_armed: false,
             switch_offered,
             disk: DiskState::Fine,
+            repair: Repair::Offered,
+            repair_wanted: false,
             pending: Pending::new(),
             pending_since: None,
             issued_at: None,
@@ -144,6 +148,29 @@ impl Popover {
         self.disk = disk;
     }
 
+    /// Whether the person has asked for the disk to be repaired since the last
+    /// look.
+    pub fn take_repair(&mut self) -> bool {
+        std::mem::take(&mut self.repair_wanted)
+    }
+
+    /// Whether a repair is asked for or running, during which the disk is
+    /// nowhere to be seen.
+    pub fn repairing(&self) -> bool {
+        self.repair == Repair::Asked
+    }
+
+    pub fn set_repair(&mut self, repair: Repair) {
+        self.repair = repair;
+    }
+
+    fn ask_repair(&mut self) {
+        if self.disk.repairable() && self.repair != Repair::Asked {
+            self.repair = Repair::Asked;
+            self.repair_wanted = true;
+        }
+    }
+
     /// Open the disk's panel under `item` unasked, since work is about to be
     /// lost. `false` while another panel is open.
     pub fn warn_of_disk(&mut self, item: DamageRect) -> bool {
@@ -183,7 +210,7 @@ impl Popover {
             Panel::Status(StatusKind::Clock) => {
                 Shows::Clock(sys_core::realtime_secs().map(|secs| secs.div_euclid(60)))
             }
-            Panel::Status(StatusKind::Disk) => Shows::Disk(self.disk),
+            Panel::Status(StatusKind::Disk) => Shows::Disk(self.disk, self.repair),
         })
     }
 
@@ -234,8 +261,8 @@ impl Popover {
                 self.overlay
                     .show_natural(&node, most, place, pointer, None::<(Role, &str)>);
             }
-            Shows::Disk(disk) => {
-                let node = views::disk_panel::<()>(disk);
+            Shows::Disk(disk, repair) => {
+                let node = views::disk_panel(disk, repair);
                 self.overlay
                     .show_natural(&node, most, place, pointer, None::<(Role, &str)>);
             }
@@ -262,7 +289,13 @@ impl Popover {
                     self.toggle_switch();
                 }
             }
-            Some(Panel::Status(StatusKind::Clock | StatusKind::Disk)) => {
+            Some(Panel::Status(StatusKind::Disk)) => {
+                let pressed: Vec<views::RepairPressed> = self.overlay.click(x, y, pressed);
+                if !pressed.is_empty() {
+                    self.ask_repair();
+                }
+            }
+            Some(Panel::Status(StatusKind::Clock)) => {
                 let _: Vec<()> = self.overlay.click(x, y, pressed);
             }
             None => {}

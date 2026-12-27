@@ -2,7 +2,7 @@ use slopos_appkit::embed::Embedded;
 use slopos_appkit::{Node, Size};
 use slopos_chrome_core::clock::WallTime;
 use slopos_chrome_core::crash::LastCrash;
-use slopos_chrome_core::disk::DiskState;
+use slopos_chrome_core::disk::{DiskState, Repair};
 use slopos_chrome_core::gate::{Checked, Gate};
 use slopos_chrome_core::key::Key;
 use slopos_chrome_core::menu::{Confirm, Ending, Menu};
@@ -109,10 +109,12 @@ fn the_compositor_s_surfaces_read_whole_at_every_width() {
     ));
 
     for disk in DiskState::TROUBLES {
-        found.extend(audited_panel(
-            &format!("disk {disk:?}"),
-            &views::disk_panel::<()>(disk),
-        ));
+        for repair in Repair::ALL {
+            found.extend(audited_panel(
+                &format!("disk {disk:?} {repair:?}"),
+                &views::disk_panel(disk, repair),
+            ));
+        }
     }
 
     found.extend(audited_panel(

@@ -251,6 +251,7 @@ if [ "$TEST_MODE" = "--test" ]; then
         --bin privd_test \
         --bin accounts_test \
         --bin priv_test \
+        --bin diskrepair_test \
         --bin package_test \
         --bin package_action_test \
         --bin supervision_test \
@@ -450,6 +451,9 @@ if [ "$TEST_MODE" = "--test" ]; then
     fi
     if [ -f "$RELEASE_DIR/priv_test" ]; then
         cp "$RELEASE_DIR/priv_test" "$BUILD_DIR/priv_test.elf"
+    fi
+    if [ -f "$RELEASE_DIR/diskrepair_test" ]; then
+        cp "$RELEASE_DIR/diskrepair_test" "$BUILD_DIR/diskrepair_test.elf"
     fi
     if [ -f "$RELEASE_DIR/package_test" ]; then
         cp "$RELEASE_DIR/package_test" "$BUILD_DIR/package_test.elf"

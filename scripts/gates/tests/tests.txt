@@ -3083,6 +3083,7 @@ userland	slopos_core::utests::utest_curl_recv_repro
 userland	slopos_core::utests::utest_cxx
 userland	slopos_core::utests::utest_dac
 userland	slopos_core::utests::utest_dac_session
+userland	slopos_core::utests::utest_diskrepair
 userland	slopos_core::utests::utest_dl
 userland	slopos_core::utests::utest_dl_session
 userland	slopos_core::utests::utest_dns_concurrent

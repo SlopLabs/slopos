@@ -13,7 +13,10 @@ use slopos_boot_core::{Guid, layout};
 use slopos_drivers::block::LocateError;
 use slopos_drivers::{block, crash};
 use slopos_fs::blockdev::BlockDevice;
-use slopos_fs::devfs::{DEV_NAME_MAX, devfs_register_crash_store, devfs_resolve_block_source};
+use slopos_fs::devfs::{
+    DEV_NAME_MAX, devfs_name_root, devfs_register_crash_store, devfs_resolve_block_source,
+};
+use slopos_fs::ext4::ReadOnlyReason;
 use slopos_fs::ext4_vfs::Ext4Mount;
 use slopos_fs::verity::VerityStatus;
 use slopos_fs::vfs::{
@@ -377,6 +380,29 @@ fn claim_root(
     })
 }
 
+/// Whether the root's disk takes writes, or would once it is repaired: not one
+/// that is protected against them, or holds what this kernel does not write.
+fn repair_may_help(info: &slopos_fs::Ext4MountInfo) -> bool {
+    match info.read_only_reason {
+        None
+        | Some(
+            ReadOnlyReason::ErrorsRecorded
+            | ReadOnlyReason::NotCleanlyUnmounted
+            | ReadOnlyReason::NeedsRecovery,
+        ) => true,
+        // Found past the superblock, on a volume whose attestation still counts:
+        // a repair writes beneath it.
+        Some(ReadOnlyReason::JournalUnusable | ReadOnlyReason::ErrorsRemountRo) => {
+            matches!(info.verity, VerityStatus::Absent)
+        }
+        Some(
+            ReadOnlyReason::Requested
+            | ReadOnlyReason::DeviceWriteProtected
+            | ReadOnlyReason::UnsupportedFeature,
+        ) => false,
+    }
+}
+
 fn attach_root() -> DiskAttachOutcome {
     let mut buf = [0u8; DEV_NAME_MAX];
     let (window, len) = match claim_root(&mut buf) {
@@ -391,11 +417,18 @@ fn attach_root() -> DiskAttachOutcome {
     match fs.attach(window, false) {
         Ok(info) => {
             klog_info!("FS: the root disk is {}", name);
+            if repair_may_help(&info) {
+                devfs_name_root(&buf[..len]);
+            }
             ROOT_EXT4.call_once(|| fs);
             DiskAttachOutcome::Mounted(info)
         }
         Err(e) => {
             klog_info!("FS: {} found but ext4 init failed: {:?}", name, e);
+            // One nobody named may be anybody's.
+            if ROOT_DEVICE.get().is_some() {
+                devfs_name_root(&buf[..len]);
+            }
             vfs_ext4_pool_release(fs, false);
             DiskAttachOutcome::MountFailed
         }

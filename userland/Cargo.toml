@@ -134,6 +134,10 @@ name = "kconsole"
 path = "src/bin/kconsole.rs"
 
 [[bin]]
+name = "diskrepair"
+path = "src/bin/diskrepair.rs"
+
+[[bin]]
 name = "endtask"
 path = "src/bin/endtask.rs"
 
@@ -362,6 +366,11 @@ path = "src/bin/tests/accounts_test.rs"
 [[bin]]
 name = "priv_test"
 path = "src/bin/tests/priv_test.rs"
+
+[[bin]]
+name = "diskrepair_test"
+path = "src/bin/tests/diskrepair_test.rs"
+doctest = false
 
 [[bin]]
 name = "package_test"

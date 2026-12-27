@@ -1275,6 +1275,20 @@ impl Ext4Mount {
             klog_info!("ext4: refusing a read-only mount of a volume whose journal needs recovery");
             return Err(VfsError::ReadOnly);
         }
+        // A volume left as it is until `e2fsck` has written it, below the
+        // attestation and then marked clean: what it still attests on the
+        // medium would be trusted again.
+        if matches!(
+            read_only_reason,
+            Some(
+                ReadOnlyReason::ErrorsRecorded
+                    | ReadOnlyReason::NotCleanlyUnmounted
+                    | ReadOnlyReason::NeedsRecovery
+            )
+        ) && let Err(e) = device.checkpoint().and_then(|()| device.flush())
+        {
+            klog_info!("verity: could not drop the stale attestation: {:?}", e);
+        }
         let read_only = read_only_reason.is_some();
         self.read_only.store(read_only, Ordering::Release);
         self.install_cached(device, superblock, geom, read_only)?;

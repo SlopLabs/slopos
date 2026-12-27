@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use slopos_abi::fs::block_ioctl;
 use slopos_boot_core::disk_id::{self, DISK_ID_MAX, DiskId};
-use slopos_ostd::sync::{IrqRwLock, IrqRwLockWriteGuard, LOCK_LEVEL_REGISTRY};
+use slopos_ostd::sync::{IrqRwLock, IrqRwLockWriteGuard, LOCK_LEVEL_REGISTRY, OnceLock};
 use slopos_ostd::{KArc, KVec, klog_info, lock_class};
 
 use super::{DEV_NAME_MAX, Emit};
@@ -26,6 +26,30 @@ const BY_PARTUUID_DIR: InodeId = 9;
 const BY_UUID_DIR: InodeId = 10;
 const BY_LABEL_DIR: InodeId = 11;
 const BY_ID_DIR: InodeId = super::crash::CRASH_DIR + 1;
+
+/// `/dev/root`, the disk boot took for the root's that takes writes, or would
+/// once repaired.
+pub(super) const ROOT_LINK: InodeId = BY_ID_DIR + 1;
+pub(super) const ROOT_LINK_NAME: &[u8] = b"root";
+
+/// The node [`ROOT_LINK`] names.
+static ROOT_NODE: OnceLock<InodeId> = OnceLock::new();
+
+/// Name `/dev/<name>` `/dev/root` too, whether it could be mounted or not.
+/// Boot, once.
+pub fn devfs_name_root(name: &[u8]) {
+    if let Some(inode) = node_inode_for(name) {
+        ROOT_NODE.call_once(|| inode);
+    }
+}
+
+fn root_node() -> Option<BlockNode> {
+    node_by_inode(*ROOT_NODE.get()?)
+}
+
+pub(super) fn root_is_named() -> bool {
+    root_node().is_some()
+}
 
 /// Each directory of `/dev/disk`: its name, its inode and the links it lists.
 const LINK_DIRS: [(&[u8], InodeId, &[LinkKind]); 4] = [
@@ -613,9 +637,29 @@ pub(super) fn is_dir(inode: InodeId) -> bool {
     inode == DISK_DIR || LinkKind::of_dir(inode).is_some()
 }
 
-/// The node a live link points at: one that still carries an identity of
-/// the kind the link names it by.
+/// The node a live link points at.
 fn link_node(inode: InodeId) -> Option<BlockNode> {
+    if inode == ROOT_LINK {
+        root_node()
+    } else {
+        identified_node(inode)
+    }
+}
+
+/// From a link's directory to its node's.
+fn link_prefix(inode: InodeId) -> &'static [u8] {
+    if inode == ROOT_LINK {
+        b""
+    } else {
+        LINK_TARGET_PREFIX
+    }
+}
+
+/// The node a `/dev/disk/by-*` link points at: one that still carries an
+/// identity of the kind the link names it by. A frame of its own, for what an
+/// identity takes.
+#[inline(never)]
+fn identified_node(inode: InodeId) -> Option<BlockNode> {
     let (kind, node) = LinkKind::of_link(inode)?;
     let node = node_by_inode(node)?;
     identity_of(kind, &node, &mut [0; DISK_ID_MAX])?;
@@ -628,7 +672,8 @@ pub(super) fn is_link(inode: InodeId) -> bool {
 
 pub(super) fn link_stat(inode: InodeId) -> Option<FileStat> {
     let node = link_node(inode)?;
-    let mut stat = FileStat::new_file(inode, (LINK_TARGET_PREFIX.len() + node.name_len) as u64);
+    let prefix = link_prefix(inode);
+    let mut stat = FileStat::new_file(inode, (prefix.len() + node.name_len) as u64);
     stat.file_type = FileType::Symlink;
     stat.mode = 0o777;
     Some(stat)
@@ -636,11 +681,12 @@ pub(super) fn link_stat(inode: InodeId) -> Option<FileStat> {
 
 pub(super) fn readlink(inode: InodeId, buf: &mut [u8]) -> VfsResult<usize> {
     let node = link_node(inode).ok_or(VfsError::NotFound)?;
-    let target_len = LINK_TARGET_PREFIX.len() + node.name_len;
+    let prefix = link_prefix(inode);
+    let target_len = prefix.len() + node.name_len;
     let len = target_len.min(buf.len());
     let mut target = [0u8; LINK_TARGET_PREFIX.len() + DEV_NAME_MAX];
-    target[..LINK_TARGET_PREFIX.len()].copy_from_slice(LINK_TARGET_PREFIX);
-    target[LINK_TARGET_PREFIX.len()..target_len].copy_from_slice(node.name());
+    target[..prefix.len()].copy_from_slice(prefix);
+    target[prefix.len()..target_len].copy_from_slice(node.name());
     buf[..len].copy_from_slice(&target[..len]);
     Ok(len)
 }

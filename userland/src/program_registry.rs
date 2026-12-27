@@ -97,6 +97,11 @@ const PROGRAM_REGISTRY: &[ProgramSpec] = &[
         desc: "Run the diagnostic console's informational commands",
     },
     ProgramSpec {
+        name: "diskrepair",
+        path: "/bin/diskrepair",
+        desc: "Repair the disk this start left out, once an administrator allows it",
+    },
+    ProgramSpec {
         name: "endtask",
         path: "/bin/endtask",
         desc: "End another user's task, once an administrator allows it",

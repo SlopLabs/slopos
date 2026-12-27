@@ -17,6 +17,21 @@
   read-only, and every later mount refuses writes until `e2fsck -fy` clears
   it. A mark a killed requester left unwritten is owed to the next operation;
   a mount that was read-only all along marks nothing.
+- **A damaged root mends itself at startup** (`/bin/diskrepair`). Boot leaves the
+  disk beside a root in memory, so nothing runs from it. Init runs `diskrepair
+  startup` before anything is saved, crash records included: `e2fsck -p`, then a
+  mount for writing, and only if that holds a restart onto the disk. A disk the
+  next boot would refuse again must never restart the machine. What `-p` leaves
+  is noted in `/run/disk-damaged`, and the desktop's disk panel offers
+  `org.slopos.disk.repair` (`e2fsck -fy`), an administrator's to confirm.
+- `/dev/root` links to the disk boot took for the root, mounted or not, unless
+  it is protected against writes or holds what the kernel does not write. The
+  action names no disk and works only on that one, while the note stands. A
+  disk without SlopOS's owners record is never written unasked.
+- **A repair writes beneath verity**, so a volume left read-only as damaged has
+  its attested bitmap emptied on the medium as it is attached. A mount that
+  trusts no attestation owes the medium that bitmap even if it writes nothing.
+- A restart in a trial boot goes back to the default kernel, as any does.
 - A marked volume's journal is still replayed, or files synced just before the
   damage would be missing; it stays read-only after.
 - The desktop says so: a red disk in the menu bar and its panel, opened once,

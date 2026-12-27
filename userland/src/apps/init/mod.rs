@@ -12,7 +12,7 @@ mod reexec;
 mod service;
 mod session;
 
-use slopos_abi::caps::{PACKAGE_UPDATE, POWER, RAW_BLOCK, SEAL};
+use slopos_abi::caps::{MOUNT, PACKAGE_UPDATE, POWER, RAW_BLOCK, SEAL};
 use slopos_abi::fs::{GREETER_UID, SESSION_UID};
 use slopos_abi::net::{SOCK_CLOEXEC, SOCK_NONBLOCK};
 use slopos_abi::syscall::{
@@ -70,6 +70,18 @@ fn run_holding(program: &[u8], argv: &[&core::ffi::CStr], caps: u64) {
     );
     if tid > 0 {
         let _ = process::waitpid(tid as u32);
+    }
+}
+
+/// A damaged disk mended, which restarts the computer onto it. Before a crash
+/// record or anything else is saved to the root in memory that stands in.
+fn repair_disk() {
+    if crate::apps::diskrepair::left_out() {
+        run_holding(
+            b"/bin/diskrepair",
+            &[c"diskrepair", c"startup"],
+            RAW_BLOCK | MOUNT | POWER,
+        );
     }
 }
 
@@ -177,6 +189,7 @@ pub fn init_user_main() {
 
 fn boot() -> ! {
     upgrade_console_font();
+    repair_disk();
     collect_crash_records();
     let root = std::path::Path::new("/");
     crate::root_layout::lay_out(root);

@@ -775,7 +775,7 @@ fn values_outside_their_grammar_refuse() {
 #[test]
 fn the_shipped_policy_speaks_to_the_person() {
     let policy = Policy::parse(SHIPPED).unwrap();
-    assert_eq!(policy.actions().len(), 41);
+    assert_eq!(policy.actions().len(), 42);
     for action in policy.actions() {
         let name = &action.name;
         assert_eq!(crate::words::describe(&action.describe), Ok(()), "{name}");
@@ -792,7 +792,11 @@ fn the_shipped_policy_speaks_to_the_person() {
         .collect();
     assert_eq!(
         destructive,
-        ["org.slopos.package.remove", "org.slopos.install"]
+        [
+            "org.slopos.package.remove",
+            "org.slopos.install",
+            "org.slopos.disk.repair"
+        ]
     );
     let mut said: Vec<&str> = policy
         .actions()
@@ -801,7 +805,7 @@ fn the_shipped_policy_speaks_to_the_person() {
         .collect();
     said.sort_unstable();
     said.dedup();
-    assert_eq!(said.len(), 41, "two actions say the same");
+    assert_eq!(said.len(), 42, "two actions say the same");
 }
 
 #[test]
@@ -1088,6 +1092,18 @@ fn the_shipped_policy_says_what_the_access_model_does() {
     assert!(asks(rescue.admits(&session, &people)).is_some());
     assert!(rescue.accepts(&args_of(&["--rescue"])));
     assert!(!rescue.accepts(&args_of(&["--rescue", "-c", "id"])));
+}
+
+#[test]
+fn a_repair_of_the_disk_is_an_administrator_s_and_takes_no_disk_s_name() {
+    let policy = Policy::parse(SHIPPED).unwrap();
+    let action = policy.action("org.slopos.disk.repair").unwrap();
+    assert_eq!(action.caps, caps::RAW_BLOCK | caps::MOUNT | caps::POWER);
+    assert!(action.accepts(&args_of(&["repair"])));
+    assert!(!action.accepts(&args_of(&["repair", "/dev/nvme0n1p1"])));
+    assert!(!action.accepts(&args_of(&["startup"])));
+    let asked = asks(action.admits(&shell(USER), &one_person())).map(|(kind, ..)| kind);
+    assert_eq!(asked, Some(Kind::Confirm));
 }
 
 #[test]
