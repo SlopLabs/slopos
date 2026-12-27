@@ -205,11 +205,14 @@ happens there: instead of being refused, a fault wakes `reclaimd`, waits, and
 is served. That alone lets the 4 GiB link finish, 327 of its 466 MiB being
 clean, and it tries the protocol while the rest of memory is untouched.
 
-- **OSTD**: one cursor operation that offers a leaf with its accessed bit, and
-  keeps it, clears the bit or takes the frame, with an atomic exchange. The
-  cursor proof covers it. The mark of rule 5.
-- **`reclaim-core`**, an I/O-free crate: ages, the clock, stamps and the
-  killer's tests, as arithmetic on plain values with the time passed in.
+The parts it stands on are in the tree, with no caller yet:
+`user_mappings::age_set_pages_4kb` offers and takes the leaves rule 5 allows,
+and `reclaim-core` holds the ages, the stamps and the killer's tests. What is
+left lands as one series, since a machine that takes pages back without the
+thrashing test can freeze.
+
+- **The file map**: `reclaim-core`'s slots in the sets' index, the clock hand,
+  the quiet batches of rule 3.
 - **`reclaimd`**, a `KernelIo` thread, started at boot or the boot fails. The
   table of such threads holds eight and may already be full on a laptop, so it
   grows. It also writes back and lets go of the sets whose last mapping went:

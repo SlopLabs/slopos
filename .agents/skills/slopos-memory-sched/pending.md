@@ -46,3 +46,7 @@
   lock** (`ForkedBacking`), and gives them back if the fork fails.
 - **A futex word under a bucket's lock may be absent**: the lock is dropped, the
   page brought in, and the word read again.
+- **A leaf over a page set's frame is marked** (`SOFTWARE_SET_PAGE`, PTE bit
+  11, the last free software bit). A fork copies the mark, a copy-on-write
+  break drops it. Only a marked leaf the process cannot store through may be
+  taken (`user_mappings::age_set_pages_4kb`).
