@@ -119,6 +119,12 @@ pub fn free_page_frame(phys_addr: PhysAddr) -> bool {
     BUDDY_ALLOCATOR.free_phys(phys_addr)
 }
 
+/// [`quarantine_rotate`] if `close` answers true, in one hold of the
+/// allocator's lock with it: no free lands between the two.
+pub fn quarantine_rotate_if(close: impl FnOnce() -> bool) -> bool {
+    BUDDY_ALLOCATOR.quarantine_rotate_if(close)
+}
+
 /// Promote the batch the closing epoch proved safe. Called by
 /// [`crate::mmu::quiesce`] from whichever CPU closes the epoch — so it must
 /// stay O(1).

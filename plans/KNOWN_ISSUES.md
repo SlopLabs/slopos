@@ -2,24 +2,6 @@
 
 ---
 
-## A frame freed while an epoch closes leaves the TLB quarantine an epoch early
-
-**Status**: Open (read from the code, not run)
-**Severity**: Low (the closing CPU has to stall between two adjacent steps, as a preempted vCPU does)
-**Component**: `mm/src/mmu/quiesce.rs:158-181` (`try_close`),
-`mm/src/page_alloc/buddy.rs` (`free_locked`, `quarantine_rotate`)
-
-`try_close` advances `EPOCH` and only then takes the buddy lock to rotate the
-quarantine. A page unmapped after the advance and freed before the rotate is
-stamped with the new epoch but joins the old epoch's batch, so it is released
-when the new epoch closes, not the one after. A CPU that acked the new epoch
-before the unmap, which the module's header says proves nothing, still
-translates the page when its frame is handed out again.
-
-Fix: advance the epoch under the buddy lock, in the hold that rotates.
-
----
-
 ## `umount` right after `waitpid` can answer `EBUSY`
 
 **Status**: Open

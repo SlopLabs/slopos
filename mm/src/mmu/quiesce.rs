@@ -43,8 +43,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// freed — releasing it while a peer still resolves its old address.
 static LAST_DEFERRED_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// Pending request to close the current epoch, set by [`request_advance`].
-static ADVANCE_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Newest epoch [`request_advance`] asked to have closed. An epoch and not a
+/// flag: a close that cleared a flag would take a request for the next epoch
+/// with it.
+static ADVANCE_REQUESTED: AtomicU64 = AtomicU64::new(0);
 
 /// Ticks with a non-empty quarantine and no advance requested.
 static IDLE_TICKS: AtomicUsize = AtomicUsize::new(0);
@@ -113,7 +115,11 @@ pub fn all_acked_after(epoch: u64) -> bool {
 /// Idempotent; the flushes happen on each CPU's own schedule.
 #[inline]
 pub fn request_advance() {
-    ADVANCE_REQUESTED.store(true, Ordering::Release);
+    let epoch = EPOCH.load(Ordering::Acquire);
+    // Read first: every free over the watermark asks.
+    if ADVANCE_REQUESTED.load(Ordering::Relaxed) < epoch {
+        ADVANCE_REQUESTED.fetch_max(epoch, Ordering::AcqRel);
+    }
 }
 
 /// Per-CPU quiesce point; two atomic loads unless an advance is pending.
@@ -129,7 +135,7 @@ pub fn tick() {
     }
 
     let epoch = EPOCH.load(Ordering::Acquire);
-    if !ADVANCE_REQUESTED.load(Ordering::Acquire) {
+    if ADVANCE_REQUESTED.load(Ordering::Acquire) < epoch {
         backstop(cpu);
         return;
     }
@@ -165,19 +171,18 @@ fn try_close(epoch: u64) -> bool {
         }
     }
 
-    // The CAS winner rotates for everyone; losers have nothing left to do.
-    if EPOCH
-        .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
-        return false;
+    // The CAS winner rotates for everyone; losers have nothing left to do. In
+    // the allocator's hold, or a frame unmapped in the new epoch and freed
+    // before the rotation joins the old epoch's batch and leaves one early.
+    let closed = crate::page_alloc::quarantine_rotate_if(|| {
+        EPOCH
+            .compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    });
+    if closed {
+        IDLE_TICKS.store(0, Ordering::Relaxed);
     }
-
-    ADVANCE_REQUESTED.store(false, Ordering::Release);
-    IDLE_TICKS.store(0, Ordering::Relaxed);
-
-    crate::page_alloc::quarantine_rotate();
-    true
+    closed
 }
 
 /// Advance a quarantine too small to trip the occupancy watermark.
@@ -213,7 +218,7 @@ pub fn force_close_epoch_for_test() -> Option<u64> {
 pub fn stats() -> (u64, bool, u64) {
     (
         EPOCH.load(Ordering::Relaxed),
-        ADVANCE_REQUESTED.load(Ordering::Relaxed),
+        ADVANCE_REQUESTED.load(Ordering::Relaxed) >= EPOCH.load(Ordering::Relaxed),
         LAST_DEFERRED_EPOCH.load(Ordering::Relaxed),
     )
 }

@@ -1065,6 +1065,17 @@ impl BuddyAllocator {
         });
     }
 
+    /// [`Self::quarantine_rotate`] if `close` answers true, in the same hold.
+    pub fn quarantine_rotate_if(&self, close: impl FnOnce() -> bool) -> bool {
+        self.with_locked(|inner, table| {
+            let closed = close();
+            if closed {
+                inner.quarantine_rotate(table);
+            }
+            closed
+        })
+    }
+
     /// Promote the proven-safe batch into the releasable backlog. O(1); the
     /// splicing is [`Self::quarantine_release_some`]'s job.
     pub fn quarantine_rotate(&self) -> u32 {
