@@ -11,7 +11,9 @@ use slopos_testing::{TestDesc, TestResult, ktap};
 
 use crate::exec::{Endowment, FdAction, spawn_program_with_attrs};
 use slopos_sched::scheduler::{sleep_current_task_ms, task_wait_for};
-use slopos_sched::task::{task_consume_zombie, task_find_by_id, task_peek_exit_info};
+use slopos_sched::task::{
+    task_consume_zombie, task_exit_is_collectable, task_find_by_id, task_peek_exit_info,
+};
 use slopos_sched::test_reports::TestReport;
 
 /// Who a utest runs as: the gated capabilities it holds beside the universal
@@ -132,15 +134,15 @@ fn dispatch(bin: &str, argv: Option<&[&[u8]]>, principal: Principal) -> TestResu
     };
 
     // TODO(tech-debt): `task_wait_for` can return before the target has run at
-    // all, so the exit cell is polled as the ground truth — make the wait
+    // all, so the status is polled as the ground truth — make the wait
     // edge-accurate and drop the poll.
-    if !child.exit_info_is_set() {
+    if !task_exit_is_collectable(&child) {
         let _ = task_wait_for(pid);
     }
     let mut polled_ms: u32 = 0;
     const POLL_STEP_MS: u32 = 1;
     const POLL_LIMIT_MS: u32 = 5000;
-    while !child.exit_info_is_set() {
+    while !task_exit_is_collectable(&child) {
         if polled_ms >= POLL_LIMIT_MS {
             klog_info!(
                 "UTEST: '{}' pid={} exceeded {}ms poll cap with no exit value",

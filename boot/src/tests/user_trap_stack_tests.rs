@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use slopos_abi::task::{INVALID_TASK_ID, TASK_FLAG_USER_MODE, TaskPriority};
+use slopos_abi::task::{INVALID_TASK_ID, TASK_FLAG_KERNEL_MODE, TASK_FLAG_USER_MODE, TaskPriority};
 use slopos_core::exec::spawn_program_with_attrs;
 use slopos_core::tests::helpers::install_static_program;
 use slopos_fs::vfs::vfs_unlink;
@@ -11,8 +11,7 @@ use slopos_kernel_services::platform::get_time_ms;
 use slopos_ostd::klog_info;
 use slopos_sched::ExitInfo;
 use slopos_sched::scheduler::yield_;
-use slopos_sched::task::{task_consume_zombie, task_find_by_id, task_peek_exit_info};
-use slopos_sched::task_struct::Current;
+use slopos_sched::task::{task_consume_zombie, task_create, task_terminate};
 use slopos_testing::{TestResult, assert_test};
 
 /// Deep enough to reach the round trip's frames from `kernel_stack_top`.
@@ -58,13 +57,17 @@ pub(crate) fn on_user_trap() {
     DEEP_TRAPS.fetch_add(1, Ordering::Relaxed);
 }
 
+extern "C" fn never_run(_: *mut core::ffi::c_void) {}
+
 fn wait_for_exit(pid: u32) -> Option<ExitInfo> {
-    let child = task_find_by_id(pid)?;
     let deadline = get_time_ms().saturating_add(EXIT_BUDGET_MS);
-    while !child.exit_info_is_set() && get_time_ms() < deadline {
+    loop {
+        let exit = task_consume_zombie(pid);
+        if exit.is_some() || get_time_ms() >= deadline {
+            return exit;
+        }
         yield_();
     }
-    task_consume_zombie(pid).or_else(|| task_peek_exit_info(pid))
 }
 
 /// Run `code` as a program until it ends, and reap it.
@@ -73,8 +76,19 @@ pub(super) fn run_probe(path: &[u8], code: &[u8]) -> Option<ExitInfo> {
         klog_info!("PROBE: could not write the program");
         return None;
     }
-    // Parented here, so the probe stays a zombie until it is reaped.
-    let parent = Current::get().map_or(INVALID_TASK_ID, |current| current.id());
+    // Never run. This phase has no task of its own, and an orphan is reaped as
+    // it ends, with nobody told how.
+    let parent = task_create(
+        b"probe-parent",
+        never_run,
+        core::ptr::null_mut(),
+        TaskPriority::Normal.as_u8(),
+        TASK_FLAG_KERNEL_MODE,
+    );
+    if parent == INVALID_TASK_ID {
+        klog_info!("PROBE: could not make the parent");
+        return None;
+    }
     let spawned = spawn_program_with_attrs(
         path,
         None,
@@ -91,6 +105,7 @@ pub(super) fn run_probe(path: &[u8], code: &[u8]) -> Option<ExitInfo> {
         parent,
     );
     let exit = spawned.ok().and_then(wait_for_exit);
+    let _ = task_terminate(parent);
     let _ = vfs_unlink(path);
     exit
 }

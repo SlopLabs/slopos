@@ -860,9 +860,16 @@ pub fn task_consume_zombie(task_id: u32) -> Option<ExitInfo> {
     Some(info)
 }
 
+/// Whether `task` has ended and its exit can be collected. The exit cell alone
+/// does not say so: it is filled before the status changes, and in between
+/// [`task_consume_zombie`] and [`task_peek_exit_info`] still answer `None`.
+pub fn task_exit_is_collectable(task: &Task) -> bool {
+    matches!(task.status(), TaskStatus::Zombie | TaskStatus::Terminated)
+}
+
 pub fn task_peek_exit_info(task_id: u32) -> Option<ExitInfo> {
     let task = task_find_by_id(task_id)?;
-    if matches!(task.status(), TaskStatus::Zombie | TaskStatus::Terminated) {
+    if task_exit_is_collectable(&task) {
         task.exit_info.try_get().cloned()
     } else {
         None
